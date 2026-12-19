@@ -50,6 +50,8 @@ try {
     $appScript = Invoke-WebRequest -Uri "$baseUrl/app.js" -UseBasicParsing
     Assert-True ($appScript.Content.Contains('window.addEventListener("hashchange"') -and $appScript.Content.Contains('function navigateTo(destination)') -and $appScript.Content.Contains('request("/api/session")')) 'Client-side navigation handles routes and starts from the session endpoint'
     Assert-True ($appScript.Content.Contains('["record", "submit", "close"]') -and $appScript.Content.Contains('Line Ministry authority decision')) 'Generic workbench actions and dual-approval fields match the server workflow API'
+    $retryableDirectoryLoad = $appScript.Content -match '(?s)\.catch\(\(error\) => \{\s*userDirectoryState\.error = error\.message;\s*userDirectoryState\.loaded = false;'
+    Assert-True ($appScript.Content.Contains('function userManagementPage()') -and $appScript.Content.Contains('function renderForcedPasswordChange()') -and $retryableDirectoryLoad -and $appScript.Content.Contains('visibleNavItems')) 'User administration, retryable directory errors and forced-password navigation are wired in the client'
     $seed = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'data\demo-data.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $sectionIds = @($seed.stages | ForEach-Object { $_.id })
     $allSectionsPresent = $true
@@ -309,6 +311,90 @@ try {
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$demoPassword`"}" } 401 'Changed password no longer accepts the seed credential'
     $null = Invoke-RestMethod -Uri "$baseUrl/api/logout" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body '{}'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $passwordSession } 401 'Logout revokes the rotated session'
+
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Get -WebSession $valuationSession } 403 'Non-Lands Division staff cannot list user accounts'
+    $accountDirectory = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Get -WebSession $landsWorkflowSession
+    $seedUsers = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'data\demo-users.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $currentStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $claimantAccounts = @($accountDirectory.users | Where-Object { $_.accountType -eq 'Claimant' })
+    $validAdminRoles = @($accountDirectory.roles | Where-Object { $_.id -and $_.label -and $_.id -ne 'public' })
+    $accountDirectoryJson = ConvertTo-Json -InputObject $accountDirectory -Depth 10 -Compress
+    Assert-True ($accountDirectory.users.Count -eq ($seedUsers.Count + $currentStore.claimants.Count) -and $claimantAccounts.Count -eq $currentStore.claimants.Count) 'Lands Division directory lists all staff and persisted claimant accounts'
+    Assert-True ($validAdminRoles.Count -eq $seedUsers.Count) 'Account directory returns populated IDs and labels for every assignable staff role'
+    Assert-True (-not $accountDirectoryJson.Contains('passwordHash') -and -not $accountDirectoryJson.Contains('salt') -and -not $accountDirectoryJson.Contains('000000000V')) 'Account directory omits password material and claimant NICs'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"name":"Weak User","email":"weak.user@demo.lais.local","role":"survey","password":"weak"}' } 400 'Staff creation enforces password strength'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"name":"Bad Role","email":"bad.role@demo.lais.local","role":"public","password":"Strong-Password-2027!"}' } 400 'Staff creation rejects claimant and unknown roles'
+    $initialAdminPassword = 'Initial-Temp-Password-2027!'
+    $newStaffBody = @{
+        name = 'Test User'
+        email = 'test.user@demo.lais.local'
+        role = 'survey'
+        password = $initialAdminPassword
+        mustChangePassword = $true
+    } | ConvertTo-Json -Compress
+    $createdStaff = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $newStaffBody
+    $managedUserId = $createdStaff.user.id
+    $createdUserJson = ConvertTo-Json -InputObject $createdStaff -Depth 10 -Compress
+    Assert-True ($createdStaff.user.accountType -eq 'Staff' -and $createdStaff.user.role -eq 'survey' -and $createdStaff.user.mustChangePassword -and -not $createdUserJson.Contains($initialAdminPassword) -and -not $createdUserJson.Contains('passwordHash')) 'Staff creation returns a safe account and requires first-login password change'
+    $userStorePath = Join-Path $testRoot 'users.json'
+    $userStoreRaw = Get-Content -LiteralPath $userStorePath -Raw -Encoding UTF8
+    $createdStoredUser = @($userStoreRaw | ConvertFrom-Json | Where-Object { $_.id -eq $managedUserId })[0]
+    Assert-True (-not $userStoreRaw.Contains($initialAdminPassword) -and -not [string]::IsNullOrWhiteSpace($createdStoredUser.passwordHash) -and $createdStoredUser.mustChangePassword) 'Created staff password persists only as a salted hash'
+    $duplicateStaffBody = $newStaffBody | ConvertFrom-Json | ConvertTo-Json -Compress
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $duplicateStaffBody } 409 'Staff creation rejects duplicate email addresses'
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body '{"email":"test.user@demo.lais.local","password":"Wrong-Password-2027!"}' } 401 "Created staff login failure $($attempt + 1) is rejected"
+    }
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body '{"email":"test.user@demo.lais.local","password":"Wrong-Password-2027!"}' } 429 'Created staff account lockout is enforced'
+    $unlockedStaff = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId/unlock" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{}'
+    Assert-True (-not $unlockedStaff.user.isLocked) 'Lands Division can clear a staff account lockout'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body '{"email":"test.user@demo.lais.local","password":"Wrong-Password-2027!"}' } 401 'Unlock clears the 429 lockout state'
+    $createdStaffSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $firstStaffLogin = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $createdStaffSession -ContentType 'application/json' -Body "{`"email`":`"test.user@demo.lais.local`",`"password`":`"$initialAdminPassword`"}"
+    $staffLoginIdentity = Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $createdStaffSession
+    Assert-True ($firstStaffLogin.user.mustChangePassword -and $staffLoginIdentity.user.mustChangePassword) 'New staff login is gated by the forced password-change flag'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $createdStaffSession } 403 'Forced-password accounts cannot access staff data before changing password'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $createdStaffSession -ContentType 'application/json' -Body '{"newPassword":"weak"}' } 400 'Forced password change enforces password strength'
+    $postCreatePassword = 'Fresh-Staff-Password-2028!'
+    $forcedChange = Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $createdStaffSession -ContentType 'application/json' -Body "{`"newPassword`":`"$postCreatePassword`"}"
+    Assert-True (-not $forcedChange.user.mustChangePassword -and (Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $createdStaffSession).user.role -eq 'survey') 'Forced password change clears the gate and restores authorized access'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"email`":`"test.user@demo.lais.local`",`"password`":`"$initialAdminPassword`"}" } 401 'Initial password stops working after forced password change'
+    $profileBody = @{ name = 'Kamal Perera'; email = 'kamal.perera@demo.lais.local'; role = 'valuation' } | ConvertTo-Json -Compress
+    $profileUpdate = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId" -Method Patch -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $profileBody
+    Assert-True ($profileUpdate.user.name -eq 'Kamal Perera' -and $profileUpdate.user.email -eq 'kamal.perera@demo.lais.local' -and $profileUpdate.user.role -eq 'valuation') 'Lands Division can edit staff profile and assign an existing role'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $createdStaffSession } 401 'Profile and role changes revoke the account’s previous session'
+    $updatedStaffSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $updatedLogin = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $updatedStaffSession -ContentType 'application/json' -Body "{`"email`":`"kamal.perera@demo.lais.local`",`"password`":`"$postCreatePassword`"}"
+    Assert-True ($updatedLogin.user.role -eq 'valuation' -and $updatedLogin.user.name -eq 'Kamal Perera') 'Updated email and role authenticate the staff account'
+    $deactivatedStaff = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId/status" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"status":"inactive"}'
+    Assert-True ($deactivatedStaff.user.status -eq 'inactive') 'Lands Division can deactivate a staff account'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $updatedStaffSession } 401 'Deactivation revokes the account’s active session'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"email`":`"kamal.perera@demo.lais.local`",`"password`":`"$postCreatePassword`"}" } 401 'Deactivated staff account cannot sign in'
+    $reactivatedStaff = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId/status" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"status":"active"}'
+    Assert-True ($reactivatedStaff.user.status -eq 'active') 'Lands Division can reactivate a staff account'
+    $resetPassword = 'Reset-Staff-Password-2029!'
+    $resetBody = @{ password = $resetPassword; mustChangePassword = $true } | ConvertTo-Json -Compress
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId/reset-password" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"password":"weak"}' } 400 'Password reset enforces password strength'
+    $resetResult = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$managedUserId/reset-password" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $resetBody
+    $resetResultJson = ConvertTo-Json -InputObject $resetResult -Depth 10 -Compress
+    Assert-True ($resetResult.user.mustChangePassword -and -not $resetResultJson.Contains($resetPassword) -and -not $resetResultJson.Contains('passwordHash')) 'Password reset can force a change without exposing the new password'
+    $resetLoginSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $resetLogin = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $resetLoginSession -ContentType 'application/json' -Body "{`"email`":`"kamal.perera@demo.lais.local`",`"password`":`"$resetPassword`"}"
+    Assert-True $resetLogin.user.mustChangePassword 'Reset password takes effect and requires a new password'
+    $postResetPassword = 'Post-Reset-Password-2030!'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $resetLoginSession -ContentType 'application/json' -Body "{`"newPassword`":`"$postResetPassword`"}"
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"email`":`"kamal.perera@demo.lais.local`",`"password`":`"$resetPassword`"}" } 401 'Reset temporary password stops working after forced change'
+    $claimantAccountId = 'claimant-CLM-0001'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$claimantAccountId/status" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"status":"inactive"}'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/claimant-login" -Method Post -ContentType 'application/json' -Body '{"nic":"000000000V"}' } 401 'Deactivated claimant portal account cannot verify'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/claimant-status" -Method Get -WebSession $publicSession } 401 'Deactivating a claimant portal account revokes its active status session'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/user-admin/users/$claimantAccountId/status" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"status":"active"}'
+    Assert-True ((Invoke-RestMethod -Uri "$baseUrl/api/claimant-login" -Method Post -ContentType 'application/json' -Body '{"nic":"000000000V"}').mode -eq 'claimant-demo') 'Lands Division can restore claimant portal access'
+    $securityAudit = (Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $landsWorkflowSession).data.audit | Where-Object { $_.type -eq 'security' }
+    $expectedSecurityActions = @('Created staff account', 'Cleared staff sign-in lockout', 'Updated staff account profile and role', 'Set staff account inactive', 'Reset staff account password', 'Set claimant portal account inactive')
+    $auditActions = @($securityAudit | ForEach-Object { $_.action })
+    Assert-True (($expectedSecurityActions | Where-Object { $auditActions -notcontains $_ }).Count -eq 0 -and (@($securityAudit | Where-Object { $_.reference -eq $managedUserId }).Count -gt 0)) 'Account lifecycle operations append security audit events without passwords'
+
     Write-Host "`n$assertions integration checks passed."
 } catch {
     if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 30 }

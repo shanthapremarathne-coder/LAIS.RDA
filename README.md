@@ -22,6 +22,8 @@ Staff sign in with a role and the shared demo-only password `Demo-Only-NotASecre
 
 The first server run copies `data\demo-users.json` to `.data\users.json`. Password changes persist in that local file. To reset demo accounts and passwords, stop the server and delete the specific `.data\users.json` file; the seed accounts and shared demo password are copied again at next start. To reset uploaded test documents, stop the server and remove the specific `.data\documents` directory. Do not use the published demo credential for any real account.
 
+Lands Division has a restricted **User management** area for listing fictional staff and claimant portal accounts, creating staff accounts with existing roles, editing staff profile/role, activating or deactivating accounts, clearing staff lockouts, and resetting staff passwords. Passwords must be 12–128 characters and contain uppercase, lowercase, a number, and a symbol; created or reset credentials can require a password change at next sign-in. Account changes are saved in `.data\users.json` or `.data\acquisitions.json` and recorded in the local security audit trail. The directory intentionally omits claimant NICs and does not provide claimant password operations.
+
 Claimants use the separate status service: the server verifies a fictional seeded NIC, then issues a claimant-scoped session.
 
 The claimant demo accepts fictional seed NICs such as `000000000V`. After verification, the response is limited to that claimant's name, claim reference, lot, status, preferred language and update date. It does not expose NIC, contact details, identity documents, bank details, evidence or compensation amounts. Staff API responses also omit raw NIC values; claimant matching happens server-side. Newly registered demo claimants do not collect NICs and therefore cannot sign into the claimant portal.
@@ -45,7 +47,7 @@ All seed records, names, references, amounts, dates and NICs are fictional. Uplo
 
 ## Tests
 
-Run the API/login/workflow integration checks from PowerShell:
+Run the API/login/workflow and Lands Division account-administration integration checks from PowerShell:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1

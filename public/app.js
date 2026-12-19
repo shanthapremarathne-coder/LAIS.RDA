@@ -13,12 +13,14 @@ const navItems = [
   ["resettlement", "Possession & resettlement", "⌂"],
   ["integrations", "Simulated integrations", "⇄"],
   ["reports", "Reports & deadlines", "▤"],
-  ["audit", "Audit trail", "≡"]
+  ["audit", "Audit trail", "≡"],
+  ["users", "User management", "♙", "Administration"]
 ];
 let sessionUser = null;
 let appData = null;
 let activeNav = "overview";
 let modalHandler = null;
+let userDirectoryState = { users: [], roles: [], loaded: false, loading: false, error: "" };
 
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -36,6 +38,7 @@ const statusClass = (status) => {
   return "blue";
 };
 const route = () => location.hash.replace(/^#\/?/, "") || "overview";
+const visibleNavItems = () => navItems.filter(([id]) => id !== "users" || sessionUser?.role === "lands-division");
 
 async function request(path, options = {}) {
   const response = await fetch(path, {
@@ -65,6 +68,10 @@ async function boot() {
   try {
     const session = await request("/api/session");
     sessionUser = session.user;
+    if (sessionUser.mustChangePassword) {
+      renderForcedPasswordChange();
+      return;
+    }
     if (sessionUser.role === "public") {
       location.hash = "#public-lookup";
       const status = await request("/api/claimant-status");
@@ -73,11 +80,44 @@ async function boot() {
     }
     const data = await request("/api/app-data");
     appData = data.data;
-    activeNav = navItems.some(([id]) => id === route()) ? route() : "overview";
+    activeNav = visibleNavItems().some(([id]) => id === route()) ? route() : "overview";
     renderShell();
   } catch {
     renderLogin();
   }
+}
+
+function passwordMeetsStrength(password) {
+  return password.length >= 12 && password.length <= 128 &&
+    /[a-z]/.test(password) && /[A-Z]/.test(password) &&
+    /\d/.test(password) && /[^A-Za-z0-9]/.test(password);
+}
+
+function renderForcedPasswordChange() {
+  app.innerHTML = `<div class="login-wrap"><section class="login-aside"><div class="brand-lockup"><div class="brand-mark">L</div><div class="brand-name">LAIS.RDA<span class="brand-sub">Land Acquisition Information System</span></div></div><div class="login-message"><div class="eyebrow">Account security</div><h1>Set a new password.</h1><p>Your administrator issued a temporary password. Choose a strong password before continuing.</p></div><div class="login-foot">Demo environment · Passwords are stored as salted hashes</div></section><section class="login-main"><form class="login-card" id="forced-password-form"><div class="eyebrow" style="color:#60816e">Password required</div><h2>Secure your account</h2><p>Signed in as ${escapeHtml(sessionUser.email || sessionUser.name)}.</p><label class="label" for="forced-new-password">New password</label><input class="input" id="forced-new-password" name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><label class="label" for="forced-confirm-password">Confirm new password</label><input class="input" id="forced-confirm-password" name="confirmPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><div class="demo-hint">Use 12–128 characters with uppercase, lowercase, a number, and a symbol.</div><div class="login-error" id="forced-password-error"></div><button class="btn btn-primary btn-block" type="submit">Set password and continue</button><button class="btn btn-outline btn-block" id="forced-logout" type="button">Sign out</button></form></section></div>`;
+  document.querySelector("#forced-password-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
+    const errorEl = document.querySelector("#forced-password-error");
+    const button = form.querySelector('button[type="submit"]');
+    errorEl.textContent = "";
+    if (values.newPassword !== values.confirmPassword) { errorEl.textContent = "New passwords do not match."; return; }
+    if (!passwordMeetsStrength(values.newPassword)) { errorEl.textContent = "Use 12–128 characters with uppercase, lowercase, a number, and a symbol."; return; }
+    button.disabled = true;
+    try {
+      const response = await request("/api/change-password", { method: "POST", body: JSON.stringify({ newPassword: values.newPassword }) });
+      sessionUser = response.user;
+      appData = (await request("/api/app-data")).data;
+      activeNav = "overview";
+      location.hash = "#overview";
+      renderShell();
+    } catch (error) {
+      errorEl.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  document.querySelector("#forced-logout").addEventListener("click", logout);
 }
 
 function renderLogin(errorMessage = "") {
@@ -102,6 +142,8 @@ function renderLogin(errorMessage = "") {
           <div class="eyebrow" style="color:#60816e">Secure workspace</div>
           <h2>Welcome back</h2>
           <p>Sign in to continue to your acquisition workspace.</p>
+          <label class="label" for="email-input">Staff email <span class="muted">(optional for seeded roles)</span></label>
+          <input class="input" type="email" id="email-input" autocomplete="username" maxlength="254" placeholder="name@demo.lais.local">
           <label class="label" for="role-select">Choose a demonstration role</label>
           <select class="select" id="role-select" required>
             ${[
@@ -125,7 +167,7 @@ function renderLogin(errorMessage = "") {
     const button = event.currentTarget.querySelector("button");
     button.disabled = true;
     try {
-      await request("/api/login", { method: "POST", body: JSON.stringify({ role: document.querySelector("#role-select").value, password: document.querySelector("#password-input").value }) });
+      await request("/api/login", { method: "POST", body: JSON.stringify({ email: document.querySelector("#email-input").value, role: document.querySelector("#role-select").value, password: document.querySelector("#password-input").value }) });
       location.hash = "#overview";
       await boot();
     } catch (error) {
@@ -188,7 +230,8 @@ function renderLookup(claimantStatus = null) {
 
 function renderShell() {
   if (!sessionUser || !appData) return renderLogin();
-  const current = navItems.find(([id]) => id === activeNav);
+  const allowedNavItems = visibleNavItems();
+  const current = allowedNavItems.find(([id]) => id === activeNav);
   const openObjectionCount = appData.objections.filter((item) => !/resolved|closed|complete/i.test(item.status)).length;
   app.innerHTML = `
     <div class="app-shell">
@@ -196,7 +239,7 @@ function renderShell() {
         <a class="sidebar-brand" href="#overview"><div class="brand-mark">L</div><div><strong>LAIS.RDA</strong><span>Acquisition workspace</span></div></a>
         <div class="nav-label">Workspace</div>
         <nav class="nav-list" aria-label="Main navigation">
-          ${navItems.map(([id, label, icon]) => `<button class="nav-item ${id === activeNav ? "active" : ""}" data-nav="${id}"${id === "objections" ? ' aria-label="Objections and inquiry"' : ""}><span class="nav-icon">${icon}</span>${label}${id === "objections" && openObjectionCount ? `<span class="nav-count">${openObjectionCount}</span>` : ""}</button>`).join("")}
+          ${allowedNavItems.map(([id, label, icon]) => `<button class="nav-item ${id === activeNav ? "active" : ""}" data-nav="${id}"${id === "objections" ? ' aria-label="Objections and inquiry"' : ""}><span class="nav-icon">${icon}</span>${label}${id === "objections" && openObjectionCount ? `<span class="nav-count">${openObjectionCount}</span>` : ""}</button>`).join("")}
         </nav>
         <div class="sidebar-bottom">
           <div class="project-switch"><small>ACTIVE PROJECT</small><strong>${escapeHtml(appData.project.id)} · Matara</strong></div>
@@ -272,6 +315,7 @@ function renderPage() {
     case "integrations": return integrationsPage();
     case "reports": return reportsPage();
     case "audit": return auditPage();
+    case "users": return userManagementPage();
     default: return overviewPage();
   }
 }
@@ -636,9 +680,149 @@ function auditPage() {
     <div class="notice-box" style="margin-top:13px">The demo API appends workflow events to its local data store. Production audit records should be tamper-evident, permission-scoped, monitored and retained under approved schedules.</div>`;
 }
 
+function userManagementPage() {
+  if (!userDirectoryState.loaded) {
+    if (!userDirectoryState.error) loadUserDirectory();
+    const retry = userDirectoryState.error ? `<button class="btn btn-outline" type="button" data-user-action="reload">Retry</button>` : "";
+    return `${pageHead("User management", "Manage demo staff and claimant portal accounts. Only Lands Division can administer accounts.", retry)}<section class="card"><div class="empty-state">${escapeHtml(userDirectoryState.error || "Loading account directory…")}</div></section>`;
+  }
+  const roles = [...new Set(userDirectoryState.users.map((account) => account.role))];
+  return `${pageHead("User management", "Manage demo staff and claimant portal accounts. Changes are saved locally and appended to the security audit trail.", `<button class="btn btn-primary" type="button" data-user-action="create">＋ Create staff account</button>`)}
+    <div class="alert-banner"><span class="alert-symbol">♙</span><div><strong>Restricted administration.</strong> Staff passwords are stored only as salted hashes. Claimant rows contain no NIC values; claimant access uses the separate fictional demo verification flow.</div></div>
+    <section class="card">
+      <div class="toolbar" style="padding:13px 15px 0">
+        <div class="toolbar-group"><input class="input" id="user-search" type="search" placeholder="Search name or email" aria-label="Search users"><select class="filter-select" id="user-role-filter" aria-label="Filter by role"><option value="">All roles</option>${roles.map((role) => `<option value="${escapeHtml(role)}">${escapeHtml(roleLabel(role))}</option>`).join("")}</select><select class="filter-select" id="user-status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option><option value="locked">Locked</option></select></div>
+        <span class="muted small">${userDirectoryState.users.length} accounts · ${userDirectoryState.users.filter((account) => account.accountType === "Staff").length} staff · ${userDirectoryState.users.filter((account) => account.accountType === "Claimant").length} claimants</span>
+      </div>
+      <div class="table-wrap"><table class="table"><thead><tr><th>Name / email</th><th>Type</th><th>Role</th><th>Status</th><th>Last login</th><th>Created</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${userDirectoryState.users.map((account) => {
+    const claimant = account.accountType === "Claimant";
+    const statusText = account.isLocked ? "Locked" : account.status;
+    return `<tr data-user-row data-account-role="${escapeHtml(account.role)}" data-account-status="${escapeHtml(account.status)}" data-account-locked="${account.isLocked ? "true" : "false"}"><td><strong>${escapeHtml(account.name)}</strong><div class="muted small">${escapeHtml(account.email || account.claimantReference || "No staff email")}</div>${account.mustChangePassword ? `<div class="status-pill warning">Password change required</div>` : ""}</td><td>${escapeHtml(account.accountType)}</td><td>${escapeHtml(account.roleLabel)}</td><td>${pill(statusText)}</td><td>${escapeHtml(dateTimeLabel(account.lastLoginAt))}</td><td>${escapeHtml(dateTimeLabel(account.createdAt))}</td><td>${escapeHtml(dateTimeLabel(account.updatedAt))}</td><td><div class="toolbar-group"><button class="btn btn-outline" type="button" data-user-action="edit" data-user-id="${escapeHtml(account.id)}" ${claimant ? "disabled title=\"Claimant profile roles are not editable here\"" : ""}>Edit</button><button class="btn ${account.status === "active" ? "btn-danger" : "btn-light"}" type="button" data-user-action="status" data-user-id="${escapeHtml(account.id)}">${account.status === "active" ? "Deactivate" : "Activate"}</button><button class="btn btn-outline" type="button" data-user-action="unlock" data-user-id="${escapeHtml(account.id)}" ${claimant || !account.isLocked ? "disabled" : ""}>Unlock</button><button class="btn btn-outline" type="button" data-user-action="reset" data-user-id="${escapeHtml(account.id)}" ${claimant ? "disabled title=\"Claimant accounts do not have staff passwords\"" : ""}>Reset password</button></div></td></tr>`;
+  }).join("")}</tbody></table></div>
+      ${userDirectoryState.error ? `<div class="notice-box" role="alert" style="margin:12px">${escapeHtml(userDirectoryState.error)}</div>` : ""}
+    </section>
+    <div class="notice-box" style="margin-top:13px">Deactivation revokes staff sessions or disables claimant portal verification. At least one active Lands Division administrator must remain. Legacy account creation dates may show “Not recorded.”</div>`;
+}
+
+function dateTimeLabel(value) {
+  if (!value) return "Not recorded";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Not recorded" : date.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function loadUserDirectory() {
+  if (userDirectoryState.loading || userDirectoryState.loaded) return;
+  userDirectoryState.loading = true;
+  userDirectoryState.error = "";
+  request("/api/user-admin/users").then((result) => {
+    userDirectoryState.users = result.users || [];
+    userDirectoryState.roles = result.roles || [];
+    userDirectoryState.loaded = true;
+  }).catch((error) => {
+    userDirectoryState.error = error.message;
+    userDirectoryState.loaded = false;
+  }).finally(() => {
+    userDirectoryState.loading = false;
+    if (activeNav === "users") renderShell();
+  });
+}
+
+function refreshUserDirectory() {
+  userDirectoryState.loaded = false;
+  userDirectoryState.loading = false;
+  loadUserDirectory();
+}
+
+function filterUserRows() {
+  const query = document.querySelector("#user-search")?.value.trim().toLowerCase() || "";
+  const role = document.querySelector("#user-role-filter")?.value || "";
+  const status = document.querySelector("#user-status-filter")?.value || "";
+  document.querySelectorAll("[data-user-row]").forEach((row) => {
+    const locked = row.dataset.accountLocked === "true";
+    const roleMatches = !role || row.dataset.accountRole === role;
+    const statusMatches = !status || (status === "locked" ? locked : row.dataset.accountStatus === status);
+    row.hidden = !(row.textContent.toLowerCase().includes(query) && roleMatches && statusMatches);
+  });
+}
+
+function adminRoleOptions(selectedRole = "") {
+  return userDirectoryState.roles.map((role) => `<option value="${escapeHtml(role.id)}" ${selectedRole === role.id ? "selected" : ""}>${escapeHtml(role.label)}</option>`).join("");
+}
+
+function createStaffAccount() {
+  openModal("Create staff account", `<p class="muted small">Only existing staff roles can be assigned. The initial password is hashed immediately and is never returned by the API.</p><label class="label" for="user-name">Full name</label><input class="input" id="user-name" name="name" minlength="2" maxlength="80" autocomplete="name" required><label class="label" for="user-email">Email</label><input class="input" id="user-email" name="email" type="email" maxlength="254" autocomplete="email" required><label class="label" for="user-role">Role</label><select class="select" id="user-role" name="role" required>${adminRoleOptions()}</select><label class="label" for="user-password">Initial password</label><input class="input" id="user-password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><label class="label" for="user-password-confirm">Confirm initial password</label><input class="input" id="user-password-confirm" name="confirmPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><div class="demo-hint">Use 12–128 characters with uppercase, lowercase, a number, and a symbol.</div><label class="label"><input type="checkbox" name="mustChangePassword" value="true" checked> Require password change at next sign-in</label>`, async (values) => {
+    if (values.password !== values.confirmPassword) { showToast("Passwords do not match.", true); return; }
+    if (!passwordMeetsStrength(values.password)) { showToast("Use 12–128 characters with uppercase, lowercase, a number, and a symbol.", true); return; }
+    const body = { name: values.name, email: values.email, role: values.role, password: values.password, mustChangePassword: values.mustChangePassword === "true" };
+    try {
+      const result = await request("/api/user-admin/users", { method: "POST", body: JSON.stringify(body) });
+      showToast(result.message);
+      refreshUserDirectory();
+    } catch (error) { showToast(error.message, true); }
+  }, "Create account");
+}
+
+function editStaffAccount(account) {
+  openModal("Edit staff profile", `<p class="muted small">Changing profile or role details revokes the staff member’s other sessions. Existing roles only.</p><label class="label" for="edit-user-name">Full name</label><input class="input" id="edit-user-name" name="name" minlength="2" maxlength="80" value="${escapeHtml(account.name)}" required><label class="label" for="edit-user-email">Email</label><input class="input" id="edit-user-email" name="email" type="email" maxlength="254" value="${escapeHtml(account.email)}" required><label class="label" for="edit-user-role">Role</label><select class="select" id="edit-user-role" name="role" required>${adminRoleOptions(account.role)}</select>`, async (values) => {
+    try {
+      const result = await request(`/api/user-admin/users/${encodeURIComponent(account.id)}`, { method: "PATCH", body: JSON.stringify(values) });
+      showToast(result.message);
+      refreshUserDirectory();
+    } catch (error) { showToast(error.message, true); }
+  }, "Save profile");
+}
+
+function confirmUserAction(action, account) {
+  if (action === "create") { createStaffAccount(); return; }
+  if (action === "reload") { refreshUserDirectory(); return; }
+  if (!account) return;
+  if (action === "edit" && account.accountType === "Staff") { editStaffAccount(account); return; }
+  if (action === "status") {
+    const nextStatus = account.status === "active" ? "inactive" : "active";
+    const effect = account.accountType === "Claimant" ? "Claimant status lookup will be disabled." : "Active staff sessions will be revoked and sign-in blocked.";
+    openModal(`${nextStatus === "inactive" ? "Deactivate" : "Activate"} account?`, `<p>${escapeHtml(account.name)} (${escapeHtml(account.email || account.claimantReference)}) will be ${nextStatus}.</p><div class="notice-box">${escapeHtml(effect)}</div>`, async () => {
+      try {
+        const result = await request(`/api/user-admin/users/${encodeURIComponent(account.id)}/status`, { method: "POST", body: JSON.stringify({ status: nextStatus }) });
+        showToast(result.message);
+        refreshUserDirectory();
+      } catch (error) { showToast(error.message, true); }
+    }, `${nextStatus === "inactive" ? "Deactivate" : "Activate"} account`);
+    return;
+  }
+  if (action === "unlock") {
+    openModal("Clear sign-in lockout?", `<p>Clear failed-login lockouts for ${escapeHtml(account.name)}?</p><div class="notice-box">This does not change the account password.</div>`, async () => {
+      try {
+        const result = await request(`/api/user-admin/users/${encodeURIComponent(account.id)}/unlock`, { method: "POST", body: "{}" });
+        showToast(result.message);
+        refreshUserDirectory();
+      } catch (error) { showToast(error.message, true); }
+    }, "Clear lockout");
+    return;
+  }
+  if (action === "reset") {
+    openModal("Reset staff password", `<p class="muted small">Set a temporary password. It is hashed before storage and is never returned or written to the audit trail.</p><label class="label" for="reset-user-password">Temporary password</label><input class="input" id="reset-user-password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><label class="label" for="reset-user-password-confirm">Confirm temporary password</label><input class="input" id="reset-user-password-confirm" name="confirmPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><div class="demo-hint">Use 12–128 characters with uppercase, lowercase, a number, and a symbol.</div><label class="label"><input type="checkbox" name="mustChangePassword" value="true" checked> Require password change at next sign-in</label>`, async (values) => {
+      if (values.password !== values.confirmPassword) { showToast("Passwords do not match.", true); return; }
+      if (!passwordMeetsStrength(values.password)) { showToast("Use 12–128 characters with uppercase, lowercase, a number, and a symbol.", true); return; }
+      const body = { password: values.password, mustChangePassword: values.mustChangePassword === "true" };
+      try {
+        const result = await request(`/api/user-admin/users/${encodeURIComponent(account.id)}/reset-password`, { method: "POST", body: JSON.stringify(body) });
+        showToast(result.message);
+        refreshUserDirectory();
+      } catch (error) { showToast(error.message, true); }
+    }, "Reset password");
+  }
+}
+
 function bindPageActions() {
   document.querySelectorAll("[data-nav]").forEach((button) => button.addEventListener("click", () => navigateTo(button.dataset.nav)));
   document.querySelectorAll("[data-action]").forEach((button) => button.addEventListener("click", () => handleAction(button.dataset.action)));
+  document.querySelectorAll("[data-user-action]").forEach((button) => button.addEventListener("click", () => {
+    const account = userDirectoryState.users.find((item) => item.id === button.dataset.userId);
+    confirmUserAction(button.dataset.userAction, account);
+  }));
+  document.querySelector("#user-search")?.addEventListener("input", filterUserRows);
+  document.querySelector("#user-role-filter")?.addEventListener("change", filterUserRows);
+  document.querySelector("#user-status-filter")?.addEventListener("change", filterUserRows);
   document.querySelectorAll("[data-work-area]").forEach((button) => button.addEventListener("click", () => openWorkArea(button.dataset.workArea)));
   document.querySelectorAll("[data-simulate-integration]").forEach((button) => button.addEventListener("click", () => {
     const name = button.dataset.simulateIntegration;
@@ -680,8 +864,9 @@ function bindPageActions() {
 
 function handleAction(action) {
   if (action === "change-password") {
-    openModal("Change demo password", `<p class="muted small">Changing the password rotates your current session. Password hashes are stored locally; this demo account is not an organizational identity.</p><label class="label" for="current-password">Current password</label><input class="input" id="current-password" name="currentPassword" type="password" autocomplete="current-password" required><label class="label" for="new-password">New password</label><input class="input" id="new-password" name="newPassword" type="password" minlength="12" autocomplete="new-password" required><label class="label" for="confirm-password">Confirm new password</label><input class="input" id="confirm-password" name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required>`, async (values) => {
+    openModal("Change demo password", `<p class="muted small">Changing the password rotates your current session. Password hashes are stored locally; this demo account is not an organizational identity.</p><label class="label" for="current-password">Current password</label><input class="input" id="current-password" name="currentPassword" type="password" autocomplete="current-password" required><label class="label" for="new-password">New password</label><input class="input" id="new-password" name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><label class="label" for="confirm-password">Confirm new password</label><input class="input" id="confirm-password" name="confirmPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><div class="demo-hint">Use 12–128 characters with uppercase, lowercase, a number, and a symbol.</div>`, async (values) => {
       if (values.newPassword !== values.confirmPassword) { showToast("New passwords do not match.", true); return; }
+      if (!passwordMeetsStrength(values.newPassword)) { showToast("Use 12–128 characters with uppercase, lowercase, a number, and a symbol.", true); return; }
       delete values.confirmPassword;
       try {
         const response = await request("/api/change-password", { method: "POST", body: JSON.stringify(values) });
@@ -761,7 +946,7 @@ function navigateTo(destination) {
     renderLookup();
     return;
   }
-  activeNav = navItems.some(([id]) => id === destination) ? destination : "overview";
+  activeNav = visibleNavItems().some(([id]) => id === destination) ? destination : "overview";
   location.hash = `#${activeNav}`;
   document.querySelector("#sidebar")?.classList.remove("open");
   renderShell();
@@ -844,7 +1029,8 @@ window.addEventListener("hashchange", () => {
     renderLogin();
     return;
   }
-  activeNav = navItems.some(([id]) => id === currentRoute) ? currentRoute : "overview";
+  activeNav = visibleNavItems().some(([id]) => id === currentRoute) ? currentRoute : "overview";
+  if (currentRoute !== activeNav) location.hash = `#${activeNav}`;
   renderShell();
 });
 

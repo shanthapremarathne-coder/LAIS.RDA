@@ -55,6 +55,31 @@ function Get-SessionUser {
         $sessions.Remove($cookie.Value)
         return $null
     }
+    if ($session.user.role -eq 'public') {
+        $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $claimant = @($store.claimants | Where-Object { $_.id -eq $session.user.claimantId } | Select-Object -First 1)
+        if ($claimant.Count -eq 0 -or $claimant[0].portalActive -eq $false) {
+            $sessions.Remove($cookie.Value)
+            return $null
+        }
+        return $session.user
+    }
+    $account = @(Read-UserStore | Where-Object { $_.id -eq $session.user.id } | Select-Object -First 1)
+    if ($account.Count -eq 0 -or [string]$account[0].status -ne 'active') {
+        $sessions.Remove($cookie.Value)
+        return $null
+    }
+    $identity = @($roleDirectory | Where-Object { $_.id -eq $account[0].role } | Select-Object -First 1)
+    if ($identity.Count -eq 0) {
+        $sessions.Remove($cookie.Value)
+        return $null
+    }
+    $session.user.email = [string]$account[0].email
+    $session.user.role = [string]$account[0].role
+    $session.user.roleLabel = $identity[0].label
+    $session.user.name = [string]$account[0].name
+    $session.user.initials = [string]$account[0].initials
+    $session.user.mustChangePassword = [bool]$account[0].mustChangePassword
     return $session.user
 }
 
@@ -79,6 +104,19 @@ function Save-UserStore {
     Move-Item -LiteralPath $temporary -Destination $userFile -Force
 }
 
+function Initialize-UserStore {
+    $users = @(Read-UserStore)
+    $changed = $false
+    foreach ($account in $users) {
+        if ($null -eq $account.PSObject.Properties['status']) { $account | Add-Member -NotePropertyName status -NotePropertyValue 'active'; $changed = $true }
+        if ($null -eq $account.PSObject.Properties['mustChangePassword']) { $account | Add-Member -NotePropertyName mustChangePassword -NotePropertyValue $false; $changed = $true }
+        if ($null -eq $account.PSObject.Properties['lastLoginAt']) { $account | Add-Member -NotePropertyName lastLoginAt -NotePropertyValue $null; $changed = $true }
+        if ($null -eq $account.PSObject.Properties['createdAt']) { $account | Add-Member -NotePropertyName createdAt -NotePropertyValue $null; $changed = $true }
+        if ($null -eq $account.PSObject.Properties['updatedAt']) { $account | Add-Member -NotePropertyName updatedAt -NotePropertyValue $null; $changed = $true }
+    }
+    if ($changed) { Save-UserStore $users }
+}
+
 function New-PasswordHash {
     param([string]$Password)
     $salt = New-Object byte[] 16
@@ -100,6 +138,79 @@ function Test-Password {
     $difference = 0
     for ($index = 0; $index -lt $expected.Length; $index++) { $difference = $difference -bor ($actual[$index] -bxor $expected[$index]) }
     return $difference -eq 0
+}
+
+function Test-StrongPassword {
+    param([string]$Password)
+    if ($Password.Length -lt 12 -or $Password.Length -gt 128) { return $false }
+    return [regex]::IsMatch($Password, '[a-z]') -and
+        [regex]::IsMatch($Password, '[A-Z]') -and
+        [regex]::IsMatch($Password, '\d') -and
+        [regex]::IsMatch($Password, '[^A-Za-z0-9]')
+}
+
+function Get-NameInitials {
+    param([string]$Name)
+    return (@($Name.Trim() -split '\s+' | Select-Object -First 2 | ForEach-Object { $_.Substring(0, 1).ToUpperInvariant() }) -join '')
+}
+
+function Get-AccountLockout {
+    param($Account)
+    $now = Get-Date
+    foreach ($key in @($loginFailures.Keys)) {
+        $identityMatch = $key.EndsWith("|$([string]$Account.email)", [System.StringComparison]::OrdinalIgnoreCase) -or
+            $key.EndsWith("|$([string]$Account.id)", [System.StringComparison]::OrdinalIgnoreCase)
+        if ($identityMatch -and $loginFailures[$key].lockedUntil -gt $now) {
+            return @{ isLocked = $true; lockedUntil = $loginFailures[$key].lockedUntil.ToString('o') }
+        }
+    }
+    return @{ isLocked = $false; lockedUntil = $null }
+}
+
+function Clear-AccountLockouts {
+    param($Account)
+    foreach ($key in @($loginFailures.Keys)) {
+        if ($key.EndsWith("|$([string]$Account.email)", [System.StringComparison]::OrdinalIgnoreCase) -or
+            $key.EndsWith("|$([string]$Account.id)", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $loginFailures.Remove($key)
+        }
+    }
+}
+
+function Revoke-AccountSessions {
+    param([string]$AccountId, [string]$PreserveToken = '')
+    foreach ($token in @($sessions.Keys)) {
+        if ($token -ne $PreserveToken -and $sessions[$token].user.id -eq $AccountId) { $sessions.Remove($token) }
+    }
+}
+
+function Get-SafeStaffAccount {
+    param($Account)
+    $identity = @($roleDirectory | Where-Object { $_.id -eq $Account.role } | Select-Object -First 1)
+    $lockout = Get-AccountLockout $Account
+    return @{
+        id = [string]$Account.id
+        accountType = 'Staff'
+        name = [string]$Account.name
+        email = [string]$Account.email
+        initials = [string]$Account.initials
+        role = [string]$Account.role
+        roleLabel = if ($identity.Count -gt 0) { [string]$identity[0].label } else { [string]$Account.role }
+        status = [string]$Account.status
+        mustChangePassword = [bool]$Account.mustChangePassword
+        isLocked = $lockout.isLocked
+        lockedUntil = $lockout.lockedUntil
+        lastLoginAt = $Account.lastLoginAt
+        createdAt = $Account.createdAt
+        updatedAt = $Account.updatedAt
+    }
+}
+
+function Add-SecurityAudit {
+    param($Actor, [string]$Action, [string]$Reference)
+    $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    Add-AuditEvent $store "$($Actor.name) ($($Actor.roleLabel))" $Action $Reference 'security'
+    Save-Store $store
 }
 
 function Set-SessionCookie {
@@ -264,6 +375,7 @@ if (-not (Test-Path -LiteralPath $dataFile)) {
 if (-not (Test-Path -LiteralPath $userFile)) {
     Copy-Item -LiteralPath $seedUsersFile -Destination $userFile
 }
+Initialize-UserStore
 
 $listener.Start()
 Write-Host "LAIS.RDA demo server listening at http://127.0.0.1:$Port"
@@ -294,25 +406,34 @@ try {
             if ($path -eq '/api/login' -and $method -eq 'POST') {
                 $body = Read-JsonBody $request
                 $password = [string]$body.password
+                $email = ([string]$body.email).Trim().ToLowerInvariant()
+                $requestedRole = [string]$body.role
                 $users = @(Read-UserStore)
-                $account = @($users | Where-Object { $_.role -eq [string]$body.role -or $_.email -eq ([string]$body.email).Trim().ToLowerInvariant() } | Select-Object -First 1)
-                $failureKey = "$($request.RemoteEndPoint.Address)|$([string]$body.role)|$(([string]$body.email).Trim().ToLowerInvariant())"
+                if (-not [string]::IsNullOrWhiteSpace($email)) {
+                    $account = @($users | Where-Object { ([string]$_.email).ToLowerInvariant() -eq $email } | Select-Object -First 1)
+                } else {
+                    $account = @($users | Where-Object { $_.role -eq $requestedRole } | Select-Object -First 1)
+                }
+                $loginIdentity = if (-not [string]::IsNullOrWhiteSpace($email)) { $email } elseif ($account.Count -gt 0) { [string]$account[0].id } else { "role:$requestedRole" }
+                $failureKey = "$($request.RemoteEndPoint.Address)|$loginIdentity"
                 $failure = $loginFailures[$failureKey]
                 if ($null -ne $failure -and $failure.lockedUntil -gt (Get-Date)) {
                     Write-JsonResponse $context 429 @{ error = 'Too many unsuccessful sign-in attempts. Try again in five minutes.' }; continue
                 }
                 $accountToVerify = if ($account.Count -gt 0) { $account[0] } else { $users[0] }
                 $passwordValid = -not [string]::IsNullOrEmpty($password) -and (Test-Password $password $accountToVerify)
-                if ($account.Count -eq 0 -or -not $passwordValid) {
+                if ($account.Count -eq 0 -or [string]$account[0].status -ne 'active' -or -not $passwordValid) {
                     $failures = if ($null -eq $failure) { 1 } else { [int]$failure.count + 1 }
                     $lockedUntil = if ($failures -ge 5) { (Get-Date).AddMinutes(5) } else { [datetime]::MinValue }
                     $loginFailures[$failureKey] = @{ count = $failures; lockedUntil = $lockedUntil }
                     Write-JsonResponse $context 401 @{ error = 'Invalid role / username or password.' }; continue
                 }
                 $loginFailures.Remove($failureKey)
+                $account[0].lastLoginAt = (Get-Date).ToString('o')
+                Save-UserStore $users
                 $token = [Guid]::NewGuid().ToString('N')
                 $identity = @($roleDirectory | Where-Object { $_.id -eq $account[0].role } | Select-Object -First 1)[0]
-                $sessionUser = @{ id = $account[0].id; email = $account[0].email; role = $account[0].role; roleLabel = $identity.label; name = $account[0].name; initials = $account[0].initials }
+                $sessionUser = @{ id = $account[0].id; email = $account[0].email; role = $account[0].role; roleLabel = $identity.label; name = $account[0].name; initials = $account[0].initials; mustChangePassword = [bool]$account[0].mustChangePassword }
                 $sessions[$token] = @{ user = $sessionUser; expiresAt = (Get-Date).AddHours(8) }
                 Set-SessionCookie $context $token
                 Write-JsonResponse $context 200 @{ user = $sessionUser; mode = 'demo' }
@@ -324,7 +445,10 @@ try {
                 if ($nic -notmatch '^\d{9}[VX]$|^\d{12}$') { Write-JsonResponse $context 400 @{ error = 'Enter a valid NIC format.' }; continue }
                 $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 $claimant = @($store.claimants | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.nic) -and $_.nic.ToUpperInvariant() -eq $nic } | Select-Object -First 1)
-                if ($claimant.Count -eq 0) { Write-JsonResponse $context 401 @{ error = 'The claimant credentials could not be verified.' }; continue }
+                if ($claimant.Count -eq 0 -or $claimant[0].portalActive -eq $false) { Write-JsonResponse $context 401 @{ error = 'The claimant credentials could not be verified.' }; continue }
+                if ($null -eq $claimant[0].PSObject.Properties['lastLoginAt']) { $claimant[0] | Add-Member -NotePropertyName lastLoginAt -NotePropertyValue $null }
+                $claimant[0].lastLoginAt = (Get-Date).ToString('o')
+                Save-Store $store
                 $token = [Guid]::NewGuid().ToString('N')
                 $sessionUser = @{ id = $claimant[0].id; role = 'public'; roleLabel = 'Claimant'; name = 'Verified claimant'; initials = 'CL'; claimantId = $claimant[0].id }
                 $sessions[$token] = @{ user = $sessionUser; expiresAt = (Get-Date).AddHours(8) }
@@ -358,6 +482,9 @@ try {
             if ($path -like '/api/*') {
                 if ($null -eq $user) { Write-JsonResponse $context 401 @{ error = 'Sign in required' }; continue }
                 if ($user.role -eq 'public') { Write-JsonResponse $context 403 @{ error = 'Public claimant access is limited to the status lookup.' }; continue }
+                if ($user.mustChangePassword -and $path -notin @('/api/session', '/api/change-password', '/api/logout')) {
+                    Write-JsonResponse $context 403 @{ error = 'Change your temporary password before continuing.' }; continue
+                }
                 if ($path -match '^/api/documents/(DOC-[A-F0-9]{32})/download$' -and $method -eq 'GET') {
                     if (@('acquisition-officer', 'lands-division', 'legal') -notcontains $user.role) {
                         Write-JsonResponse $context 403 @{ error = 'This role cannot download claimant evidence.' }; continue
@@ -389,24 +516,206 @@ try {
                     Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = (Get-RedactedStore $store) }
                     continue
                 }
+                if ($path -eq '/api/user-admin/users' -and $method -eq 'GET') {
+                    if ($user.role -ne 'lands-division') { Write-JsonResponse $context 403 @{ error = 'Only Lands Division may administer demo accounts.' }; continue }
+                    $staffUsers = @(Read-UserStore)
+                    $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $managedUsers = @()
+                    foreach ($account in $staffUsers) { $managedUsers += ,(Get-SafeStaffAccount $account) }
+                    foreach ($claimant in @($store.claimants)) {
+                        $portalActive = $null -eq $claimant.PSObject.Properties['portalActive'] -or $claimant.portalActive -ne $false
+                        $managedUsers += ,@{
+                            id = "claimant-$($claimant.id)"
+                            claimantReference = [string]$claimant.id
+                            accountType = 'Claimant'
+                            name = [string]$claimant.name
+                            email = ''
+                            initials = ''
+                            role = 'public'
+                            roleLabel = 'Claimant'
+                            status = if ($portalActive) { 'active' } else { 'inactive' }
+                            mustChangePassword = $false
+                            isLocked = $false
+                            lockedUntil = $null
+                            lastLoginAt = $claimant.lastLoginAt
+                            createdAt = $claimant.createdAt
+                            updatedAt = $claimant.updated
+                        }
+                    }
+                    $adminRoles = @($roleDirectory | ForEach-Object { @{ id = [string]$_.id; label = [string]$_.label } })
+                    Write-JsonResponse $context 200 @{ users = $managedUsers; roles = $adminRoles }
+                    continue
+                }
+                if ($path -eq '/api/user-admin/users' -and $method -eq 'POST') {
+                    if ($user.role -ne 'lands-division') { Write-JsonResponse $context 403 @{ error = 'Only Lands Division may administer demo accounts.' }; continue }
+                    $body = Read-JsonBody $request
+                    $name = ([string]$body.name).Trim()
+                    $email = ([string]$body.email).Trim().ToLowerInvariant()
+                    $role = [string]$body.role
+                    $password = [string]$body.password
+                    if ($name.Length -lt 2 -or $name.Length -gt 80 -or $name -match '[\r\n]') {
+                        Write-JsonResponse $context 400 @{ error = 'Name must be 2–80 characters on one line.' }; continue
+                    }
+                    if ($email.Length -gt 254 -or $email -notmatch '^[^@\s]{1,64}@[^@\s.]+(?:\.[^@\s.]+)+$') {
+                        Write-JsonResponse $context 400 @{ error = 'Enter a valid email address.' }; continue
+                    }
+                    if (@($roleDirectory.id) -notcontains $role) { Write-JsonResponse $context 400 @{ error = 'Select one of the existing staff roles.' }; continue }
+                    if (-not (Test-StrongPassword $password)) { Write-JsonResponse $context 400 @{ error = 'Use 12–128 characters with uppercase, lowercase, a number, and a symbol.' }; continue }
+                    $staffUsers = @(Read-UserStore)
+                    if (@($staffUsers | Where-Object { ([string]$_.email).ToLowerInvariant() -eq $email }).Count -gt 0) {
+                        Write-JsonResponse $context 409 @{ error = 'A staff account already uses that email address.' }; continue
+                    }
+                    $passwordHash = New-PasswordHash $password
+                    $now = (Get-Date).ToString('o')
+                    $account = @{
+                        id = 'user-' + [Guid]::NewGuid().ToString('N').ToUpperInvariant()
+                        email = $email
+                        role = $role
+                        name = $name
+                        initials = (Get-NameInitials $name)
+                        salt = $passwordHash.salt
+                        passwordHash = $passwordHash.passwordHash
+                        iterations = $passwordHash.iterations
+                        status = 'active'
+                        mustChangePassword = [bool]$body.mustChangePassword
+                        lastLoginAt = $null
+                        createdAt = $now
+                        updatedAt = $now
+                    }
+                    Save-UserStore (@($staffUsers) + @($account))
+                    Add-SecurityAudit $user 'Created staff account' $account.id
+                    Write-JsonResponse $context 201 @{ user = (Get-SafeStaffAccount $account); message = 'Staff account created. The password was hashed before storage.' }
+                    continue
+                }
+                if ($path -match '^/api/user-admin/users/([^/]+)(?:/(status|unlock|reset-password))?$') {
+                    if ($user.role -ne 'lands-division') { Write-JsonResponse $context 403 @{ error = 'Only Lands Division may administer demo accounts.' }; continue }
+                    $targetId = [string]$Matches[1]
+                    $operation = [string]$Matches[2]
+                    if ([string]::IsNullOrWhiteSpace($operation) -and $method -eq 'PATCH') {
+                        if ($targetId -like 'claimant-*') { Write-JsonResponse $context 400 @{ error = 'Claimant profile and role changes are not supported from user administration.' }; continue }
+                        $body = Read-JsonBody $request
+                        $staffUsers = @(Read-UserStore)
+                        $target = @($staffUsers | Where-Object { $_.id -eq $targetId } | Select-Object -First 1)
+                        if ($target.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Staff account not found.' }; continue }
+                        $name = ([string]$body.name).Trim()
+                        $email = ([string]$body.email).Trim().ToLowerInvariant()
+                        $role = [string]$body.role
+                        if ($name.Length -lt 2 -or $name.Length -gt 80 -or $name -match '[\r\n]') {
+                            Write-JsonResponse $context 400 @{ error = 'Name must be 2–80 characters on one line.' }; continue
+                        }
+                        if ($email.Length -gt 254 -or $email -notmatch '^[^@\s]{1,64}@[^@\s.]+(?:\.[^@\s.]+)+$') {
+                            Write-JsonResponse $context 400 @{ error = 'Enter a valid email address.' }; continue
+                        }
+                        if (@($roleDirectory.id) -notcontains $role) { Write-JsonResponse $context 400 @{ error = 'Select one of the existing staff roles.' }; continue }
+                        if (@($staffUsers | Where-Object { $_.id -ne $targetId -and ([string]$_.email).ToLowerInvariant() -eq $email }).Count -gt 0) {
+                            Write-JsonResponse $context 409 @{ error = 'A staff account already uses that email address.' }; continue
+                        }
+                        if ($target[0].role -eq 'lands-division' -and $role -ne 'lands-division' -and @($staffUsers | Where-Object { $_.id -ne $targetId -and $_.role -eq 'lands-division' -and $_.status -eq 'active' }).Count -eq 0) {
+                            Write-JsonResponse $context 409 @{ error = 'At least one active Lands Division administrator must remain.' }; continue
+                        }
+                        if ($targetId -eq $user.id -and $role -ne 'lands-division') {
+                            Write-JsonResponse $context 409 @{ error = 'You cannot remove your own Lands Division access.' }; continue
+                        }
+                        Clear-AccountLockouts $target[0]
+                        $target[0].name = $name
+                        $target[0].email = $email
+                        $target[0].role = $role
+                        $target[0].initials = (Get-NameInitials $name)
+                        $target[0].updatedAt = (Get-Date).ToString('o')
+                        Save-UserStore $staffUsers
+                        $cookie = $request.Cookies['lais_session']
+                        $preserveToken = if ($targetId -eq $user.id -and $null -ne $cookie) { [string]$cookie.Value } else { '' }
+                        Revoke-AccountSessions $targetId $preserveToken
+                        Add-SecurityAudit $user 'Updated staff account profile and role' $targetId
+                        Write-JsonResponse $context 200 @{ user = (Get-SafeStaffAccount $target[0]); message = 'Staff account updated. Other active sessions were revoked.' }
+                        continue
+                    }
+                    if ($operation -eq 'status' -and $method -eq 'POST') {
+                        $body = Read-JsonBody $request
+                        $requestedStatus = [string]$body.status
+                        if (@('active', 'inactive') -notcontains $requestedStatus) { Write-JsonResponse $context 400 @{ error = 'Status must be active or inactive.' }; continue }
+                        if ($targetId -like 'claimant-*') {
+                            $claimantId = $targetId.Substring('claimant-'.Length)
+                            $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                            $claimant = @($store.claimants | Where-Object { $_.id -eq $claimantId } | Select-Object -First 1)
+                            if ($claimant.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Claimant account not found.' }; continue }
+                            if ($null -eq $claimant[0].PSObject.Properties['portalActive']) { $claimant[0] | Add-Member -NotePropertyName portalActive -NotePropertyValue $true }
+                            $claimant[0].portalActive = $requestedStatus -eq 'active'
+                            $claimant[0].updated = (Get-Date).ToString('o')
+                            Save-Store $store
+                            Add-SecurityAudit $user "Set claimant portal account $requestedStatus" $claimantId
+                            Write-JsonResponse $context 200 @{ message = "Claimant portal account set to $requestedStatus." }
+                            continue
+                        }
+                        $staffUsers = @(Read-UserStore)
+                        $target = @($staffUsers | Where-Object { $_.id -eq $targetId } | Select-Object -First 1)
+                        if ($target.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Staff account not found.' }; continue }
+                        if ($targetId -eq $user.id -and $requestedStatus -eq 'inactive') { Write-JsonResponse $context 409 @{ error = 'You cannot deactivate your own Lands Division account.' }; continue }
+                        if ($target[0].role -eq 'lands-division' -and $requestedStatus -eq 'inactive' -and @($staffUsers | Where-Object { $_.id -ne $targetId -and $_.role -eq 'lands-division' -and $_.status -eq 'active' }).Count -eq 0) {
+                            Write-JsonResponse $context 409 @{ error = 'At least one active Lands Division administrator must remain.' }; continue
+                        }
+                        $target[0].status = $requestedStatus
+                        $target[0].updatedAt = (Get-Date).ToString('o')
+                        Save-UserStore $staffUsers
+                        if ($requestedStatus -eq 'inactive') { Revoke-AccountSessions $targetId }
+                        Add-SecurityAudit $user "Set staff account $requestedStatus" $targetId
+                        Write-JsonResponse $context 200 @{ user = (Get-SafeStaffAccount $target[0]); message = "Staff account set to $requestedStatus." }
+                        continue
+                    }
+                    if ($operation -eq 'unlock' -and $method -eq 'POST') {
+                        if ($targetId -like 'claimant-*') { Write-JsonResponse $context 400 @{ error = 'Claimant portal accounts do not use staff password lockouts.' }; continue }
+                        $staffUsers = @(Read-UserStore)
+                        $target = @($staffUsers | Where-Object { $_.id -eq $targetId } | Select-Object -First 1)
+                        if ($target.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Staff account not found.' }; continue }
+                        Clear-AccountLockouts $target[0]
+                        Add-SecurityAudit $user 'Cleared staff sign-in lockout' $targetId
+                        Write-JsonResponse $context 200 @{ user = (Get-SafeStaffAccount $target[0]); message = 'Account sign-in lockout cleared.' }
+                        continue
+                    }
+                    if ($operation -eq 'reset-password' -and $method -eq 'POST') {
+                        if ($targetId -like 'claimant-*') { Write-JsonResponse $context 400 @{ error = 'Claimant portal accounts authenticate with demo NIC verification and have no staff password.' }; continue }
+                        $body = Read-JsonBody $request
+                        $password = [string]$body.password
+                        if (-not (Test-StrongPassword $password)) { Write-JsonResponse $context 400 @{ error = 'Use 12–128 characters with uppercase, lowercase, a number, and a symbol.' }; continue }
+                        $staffUsers = @(Read-UserStore)
+                        $target = @($staffUsers | Where-Object { $_.id -eq $targetId } | Select-Object -First 1)
+                        if ($target.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Staff account not found.' }; continue }
+                        if ($targetId -eq $user.id) { Write-JsonResponse $context 409 @{ error = 'Use Change password for your own account.' }; continue }
+                        $passwordHash = New-PasswordHash $password
+                        $target[0].salt = $passwordHash.salt
+                        $target[0].passwordHash = $passwordHash.passwordHash
+                        $target[0].iterations = $passwordHash.iterations
+                        $target[0].mustChangePassword = if ($null -eq $body.PSObject.Properties['mustChangePassword']) { $true } else { [bool]$body.mustChangePassword }
+                        $target[0].updatedAt = (Get-Date).ToString('o')
+                        Save-UserStore $staffUsers
+                        Clear-AccountLockouts $target[0]
+                        Revoke-AccountSessions $targetId
+                        Add-SecurityAudit $user 'Reset staff account password' $targetId
+                        Write-JsonResponse $context 200 @{ user = (Get-SafeStaffAccount $target[0]); message = 'Password reset. The password was hashed and is not returned or logged.' }
+                        continue
+                    }
+                    Write-JsonResponse $context 405 @{ error = 'Unsupported user-administration operation.' }
+                    continue
+                }
                 if ($path -eq '/api/change-password' -and $method -eq 'POST') {
                     $body = Read-JsonBody $request
                     $currentPassword = [string]$body.currentPassword
                     $newPassword = [string]$body.newPassword
-                    if ($newPassword.Length -lt 12) { Write-JsonResponse $context 400 @{ error = 'New passwords must be at least 12 characters.' }; continue }
+                    if (-not (Test-StrongPassword $newPassword)) { Write-JsonResponse $context 400 @{ error = 'Use 12–128 characters with uppercase, lowercase, a number, and a symbol.' }; continue }
                     if ($newPassword -eq $currentPassword) { Write-JsonResponse $context 400 @{ error = 'Choose a new password different from the current password.' }; continue }
                     $users = @(Read-UserStore)
                     $account = @($users | Where-Object { $_.id -eq $user.id } | Select-Object -First 1)
-                    if ($account.Count -eq 0 -or -not (Test-Password $currentPassword $account[0])) { Write-JsonResponse $context 401 @{ error = 'Current password is incorrect.' }; continue }
+                    if ($account.Count -eq 0 -or (-not $user.mustChangePassword -and -not (Test-Password $currentPassword $account[0]))) { Write-JsonResponse $context 401 @{ error = 'Current password is incorrect.' }; continue }
                     $passwordHash = New-PasswordHash $newPassword
                     $account[0].salt = $passwordHash.salt
                     $account[0].passwordHash = $passwordHash.passwordHash
                     $account[0].iterations = $passwordHash.iterations
+                    $account[0].mustChangePassword = $false
+                    $account[0].updatedAt = (Get-Date).ToString('o')
                     Save-UserStore $users
-                    foreach ($sessionToken in @($sessions.Keys)) {
-                        if ($sessions[$sessionToken].user.id -eq $user.id) { $sessions.Remove($sessionToken) }
-                    }
+                    Revoke-AccountSessions ([string]$user.id)
                     $newToken = [Guid]::NewGuid().ToString('N')
+                    $user.mustChangePassword = $false
                     $sessions[$newToken] = @{ user = $user; expiresAt = (Get-Date).AddHours(8) }
                     Set-SessionCookie $context $newToken
                     $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
