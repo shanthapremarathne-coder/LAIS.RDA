@@ -1,0 +1,555 @@
+const app = document.querySelector("#app");
+const navItems = [
+  ["overview", "Overview", "⌂", "Workspace"],
+  ["acquisitions", "Acquisitions", "▤"],
+  ["workflow", "Statutory workflow", "◷", "Process"],
+  ["lots", "Lots & tracing", "⌖"],
+  ["claimants", "Claimants", "♙"],
+  ["objections", "Objections & inquiry", "⚖"],
+  ["valuation", "Valuation & awards", "◈"],
+  ["compensation", "Compensation", "↗"],
+  ["legal", "Appeals & legal", "§"],
+  ["resettlement", "Possession & resettlement", "⌂"],
+  ["audit", "Audit trail", "≡"]
+];
+let sessionUser = null;
+let appData = null;
+let activeNav = "overview";
+let modalHandler = null;
+
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+}[char]));
+const roleLabel = (role) => appData?.roles?.find((item) => item.id === role)?.label || role;
+const money = (value) => new Intl.NumberFormat("en-LK", { style: "currency", currency: "LKR", maximumFractionDigits: 0 }).format(value);
+const dateLabel = (value) => value ? new Date(value).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+const initials = (name) => String(name || "").split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase();
+const statusClass = (status) => {
+  const value = String(status || "").toLowerCase();
+  if (/not configured|pending/.test(value)) return "neutral";
+  if (/objection|court|high|overdue|urgent/.test(value)) return "danger";
+  if (/progress|review|pending|scheduled|inquiry/.test(value)) return "warning";
+  if (/paid|complete|approved|acquired|resolved/.test(value)) return "neutral";
+  return "blue";
+};
+const route = () => location.hash.replace(/^#\/?/, "") || "overview";
+
+async function request(path, options = {}) {
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "The request could not be completed.");
+  return data;
+}
+
+async function boot() {
+  if (route() === "public-lookup") {
+    renderLookup();
+    return;
+  }
+  try {
+    const session = await request("/api/session");
+    sessionUser = session.user;
+    if (sessionUser.role === "public") {
+      location.hash = "#public-lookup";
+      renderLookup();
+      return;
+    }
+    const data = await request("/api/app-data");
+    appData = data.data;
+    activeNav = navItems.some(([id]) => id === route()) ? route() : "overview";
+    renderShell();
+  } catch {
+    renderLogin();
+  }
+}
+
+function renderLogin(errorMessage = "") {
+  app.innerHTML = `
+    <div class="login-wrap">
+      <section class="login-aside">
+        <div class="brand-lockup"><div class="brand-mark">L</div><div class="brand-name">LAIS.RDA<span class="brand-sub">Land Acquisition Information System</span></div></div>
+        <div class="login-message">
+          <div class="eyebrow">Road Development Authority · Sri Lanka</div>
+          <h1>Land, handled with care.</h1>
+          <p>A shared, auditable workspace for acquisition teams and the communities affected by infrastructure projects.</p>
+          <div class="login-steps">
+            <div class="login-step"><span class="step-dot">01</span> One clear view of every lot and stage</div>
+            <div class="login-step"><span class="step-dot">02</span> Role-gated statutory decisions</div>
+            <div class="login-step"><span class="step-dot">03</span> Claimant-first status and communication</div>
+          </div>
+        </div>
+        <div class="login-foot">Demonstration environment · Fictional project and claimant records</div>
+      </section>
+      <section class="login-main">
+        <form class="login-card" id="login-form">
+          <div class="eyebrow" style="color:#60816e">Secure workspace</div>
+          <h2>Welcome back</h2>
+          <p>Sign in to continue to your acquisition workspace.</p>
+          <label class="label" for="role-select">Choose a demonstration role</label>
+          <select class="select" id="role-select" required>
+            ${[
+              ["acquisition-officer", "Acquisition Officer"], ["lands-division", "Lands Division"],
+              ["highway-project", "Highway / Project"], ["survey", "Survey"], ["valuation", "Valuation"],
+              ["line-ministry", "Line Ministry"], ["land-ministry", "Land Ministry"], ["legal", "Legal"], ["accounts", "Accounts"], ["public", "Public / Claimant · status lookup"]
+            ].map(([id, name]) => `<option value="${id}">${name}</option>`).join("")}
+          </select>
+          <div class="demo-hint">Demo access is role-based for preview only. In production, connect your organization’s identity provider and enforce user assignments server-side.</div>
+          <div class="login-error" id="login-error">${escapeHtml(errorMessage)}</div>
+          <button class="btn btn-primary btn-block" type="submit">Continue to workspace <span>→</span></button>
+          <div class="sso-note">SSO-ready sign-in boundary · No external identity service is connected in this demo.</div>
+          <a class="public-link" href="#public-lookup">Check claimant status →</a>
+        </form>
+      </section>
+    </div>`;
+  document.querySelector("#login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button");
+    button.disabled = true;
+    try {
+      await request("/api/login", { method: "POST", body: JSON.stringify({ role: document.querySelector("#role-select").value }) });
+      location.hash = "#overview";
+      await boot();
+    } catch (error) {
+      document.querySelector("#login-error").textContent = error.message;
+      button.disabled = false;
+    }
+  });
+}
+
+function renderLookup() {
+  app.innerHTML = `
+    <div class="login-wrap">
+      <section class="login-aside">
+        <div class="brand-lockup"><div class="brand-mark">L</div><div class="brand-name">LAIS.RDA<span class="brand-sub">Public claimant service</span></div></div>
+        <div class="login-message"><div class="eyebrow">A clear view of your claim</div><h1>Your claim, in view.</h1><p>Check a demonstration acquisition claim using your National Identity Card number. Only limited status details are shown.</p></div>
+        <div class="login-foot">Demo records only · Never use this service for a real claim.</div>
+      </section>
+      <section class="login-main">
+        <div class="lookup-wrap">
+          <form class="card lookup-card" id="lookup-form">
+            <h2 class="section-title" style="font-size:18px">Check claim status</h2>
+            <p class="muted small">Enter the NIC used for your claim. The demo accepts only fictional seeded records.</p>
+            <label class="label" for="nic-input">National Identity Card number</label>
+            <input id="nic-input" class="input" autocomplete="off" placeholder="e.g. 000000000V" required>
+            <div class="notice-box" style="margin-top:13px">For privacy, this lookup will not show contact details, identity documents, bank information or compensation amounts.</div>
+            <div class="login-error" id="lookup-error"></div>
+            <button class="btn btn-primary btn-block" type="submit">Check status</button>
+            <div id="lookup-result"></div>
+            <a class="public-link" href="#login">Staff sign in →</a>
+          </form>
+        </div>
+      </section>
+    </div>`;
+  document.querySelector("#lookup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const errorEl = document.querySelector("#lookup-error");
+    const resultEl = document.querySelector("#lookup-result");
+    errorEl.textContent = "";
+    resultEl.innerHTML = "";
+    try {
+      const result = await request("/api/claimant-lookup", { method: "POST", body: JSON.stringify({ nic: document.querySelector("#nic-input").value }) });
+      resultEl.innerHTML = `<div class="lookup-result"><div class="lookup-reference">${escapeHtml(result.claimReference)}</div><div class="lookup-result-grid"><div><small>Current status</small><strong>${escapeHtml(result.status)}</strong></div><div><small>Lot reference</small><strong>${escapeHtml(result.lotReference)}</strong></div><div><small>Preferred language</small><strong>${escapeHtml(result.preferredLanguage)}</strong></div></div><div class="muted small">Updated ${escapeHtml(dateLabel(result.lastUpdated))}</div><p class="muted small">${escapeHtml(result.message)}</p></div>`;
+    } catch (error) {
+      errorEl.textContent = error.message;
+    }
+  });
+}
+
+function renderShell() {
+  if (!sessionUser || !appData) return renderLogin();
+  const current = navItems.find(([id]) => id === activeNav);
+  app.innerHTML = `
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <a class="sidebar-brand" href="#overview"><div class="brand-mark">L</div><div><strong>LAIS.RDA</strong><span>Acquisition workspace</span></div></a>
+        <div class="nav-label">Workspace</div>
+        <nav class="nav-list" aria-label="Main navigation">
+          ${navItems.map(([id, label, icon], index) => `<button class="nav-item ${id === activeNav ? "active" : ""}" data-nav="${id}"${id === "objections" ? ' aria-label="Objections and inquiry"' : ""}><span class="nav-icon">${icon}</span>${label}${id === "objections" ? '<span class="nav-count">3</span>' : ""}</button>${index === 0 || index === 1 || index === 5 || index === 7 ? "" : ""}`).join("")}
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="project-switch"><small>ACTIVE PROJECT</small><strong>${escapeHtml(appData.project.id)} · Matara</strong></div>
+          <div class="environment-tag">Demo environment · Role: ${escapeHtml(sessionUser.roleLabel)}</div>
+        </div>
+      </aside>
+      <section class="main-area">
+        <header class="topbar">
+          <div style="display:flex;align-items:center;gap:10px"><button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button><div class="crumb">Workspace <span class="muted">/</span> <strong>${escapeHtml(current?.[1] || "Overview")}</strong></div></div>
+          <div class="top-actions">
+            <div class="search-wrap"><span class="search-icon">⌕</span><input id="global-search" class="search-input" placeholder="Search lots, claims…" aria-label="Search lots or claims"></div>
+            <button class="icon-button" title="Notifications" aria-label="Notifications">♧</button>
+            <div class="user-menu"><div class="avatar">${escapeHtml(sessionUser.initials)}</div><div class="user-name">${escapeHtml(sessionUser.name)}<span class="user-role">${escapeHtml(sessionUser.roleLabel)}</span></div><button class="icon-button" id="logout-button" title="Sign out" aria-label="Sign out">↪</button></div>
+          </div>
+        </header>
+        <main class="content" id="page-content">${renderPage()}</main>
+      </section>
+    </div>`;
+  document.querySelector("#mobile-menu").addEventListener("click", () => document.querySelector("#sidebar").classList.toggle("open"));
+  document.querySelector("#logout-button").addEventListener("click", logout);
+  const search = document.querySelector("#global-search");
+  search?.addEventListener("input", () => {
+    const query = search.value.toLowerCase();
+    if (!query) return;
+    if ((appData.lots || []).some((lot) => lot.id.toLowerCase().includes(query) || lot.owner.toLowerCase().includes(query))) {
+      activeNav = "lots";
+      location.hash = "#lots";
+      renderShell();
+      document.querySelector("#lot-filter").value = search.value;
+      document.querySelector("#lot-filter").dispatchEvent(new Event("input"));
+    } else if ((appData.claimants || []).some((claimant) => claimant.name.toLowerCase().includes(query) || claimant.id.toLowerCase().includes(query))) {
+      activeNav = "claimants";
+      location.hash = "#claimants";
+      renderShell();
+      document.querySelector("#claimant-filter").value = search.value;
+      document.querySelector("#claimant-filter").dispatchEvent(new Event("input"));
+    }
+  });
+  bindPageActions();
+}
+
+function pageHead(title, description, actions = "") {
+  return `<div class="page-head"><div><h1>${title}</h1><p>${description}</p></div><div class="head-actions">${actions}</div></div>`;
+}
+function button(label, action, kind = "outline", extra = "") {
+  return `<button class="btn btn-${kind}" data-action="${action}" ${extra}>${label}</button>`;
+}
+function pill(status, extra = "") {
+  return `<span class="status-pill ${statusClass(status)} ${extra}">${escapeHtml(status)}</span>`;
+}
+function project() { return appData.project; }
+function completedStages() { return appData.stages.filter((stage) => stage.status === "complete").length; }
+function overallProgress() {
+  const applicable = appData.stages.filter((stage) => (stage.branch !== "expedited" || project().route === "expedited") && stage.status !== "not_configured");
+  return Math.round(completedStages() / applicable.length * 100);
+}
+
+function renderPage() {
+  switch (activeNav) {
+    case "overview": return overviewPage();
+    case "acquisitions": return acquisitionsPage();
+    case "workflow": return workflowPage();
+    case "lots": return lotsPage();
+    case "claimants": return claimantsPage();
+    case "objections": return objectionsPage();
+    case "valuation": return valuationPage();
+    case "compensation": return compensationPage();
+    case "legal": return legalPage();
+    case "resettlement": return resettlementPage();
+    case "audit": return auditPage();
+    default: return overviewPage();
+  }
+}
+
+function overviewPage() {
+  const p = project();
+  const stages = appData.stages.filter((stage) => stage.status === "complete").slice(-4).reverse();
+  const chart = [31, 38, 46, 52, 61, 68, 75, 82].map((value, index) => `<div class="chart-column"><div class="chart-bar ${index === 7 ? "current" : ""}" style="height:${value}%"></div><small>${["May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][index]}</small></div>`).join("");
+  return `
+    ${pageHead("Good morning, " + escapeHtml(sessionUser.name.split(" ")[0]), "Your acquisition portfolio at a glance.", `${button("＋ New acquisition", "new-acquisition", "primary")}`)}
+    <div class="alert-banner"><span class="alert-symbol">◷</span><div><strong>3 items need attention</strong> · 2 objections are approaching hearing dates; 1 compensation voucher is awaiting accounts review.</div><button class="btn btn-outline" style="margin-left:auto;padding:7px 9px" data-nav="objections">Review items →</button></div>
+    <div class="stats-grid">
+      ${statCard("Total acquisition area", `${p.areaHa} ha`, "Across " + p.lotsTotal + " project lots", "⌖")}
+      ${statCard("Lots acquired", `${p.lotsAcquired} / ${p.lotsTotal}`, `${Math.round(p.lotsAcquired / p.lotsTotal * 100)}% of project lots`, "▧")}
+      ${statCard("Claims in progress", appData.claimants.length, "Across active claimant records", "♙")}
+      ${statCard("Project allocation", money(p.budgetLkr), "Approved project budget", "◈")}
+    </div>
+    <div class="dashboard-grid">
+      <section class="card">
+        <div class="card-heading"><h2>Acquisition progress</h2><span>${escapeHtml(p.id)} · ${escapeHtml(p.district)} District</span></div>
+        <div class="progress-wrap"><div class="progress-copy"><strong>${overallProgress()}%</strong><span>${completedStages()} of ${appData.stages.filter((stage) => (stage.branch !== "expedited" || p.route === "expedited") && stage.status !== "not_configured").length} configured statutory milestones completed</span></div><div class="progress-track"><div class="progress-fill" style="width:${overallProgress()}%"></div></div><div class="progress-legend"><span>Initiated Aug 2025</span><span>Target Dec 2027</span></div></div>
+        <div class="chart">${chart}</div><div class="chart-caption"><span>Lots reaching acquisition milestones</span><strong>72 of 128</strong></div>
+      </section>
+      <section class="card">
+        <div class="card-heading"><h2>Current project</h2><span class="route-label">${p.route === "expedited" ? "SECTION 38A ROUTE" : "NORMAL ROUTE"}</span></div>
+        <div class="card-pad">
+          <div style="font:700 15px Manrope,sans-serif;line-height:1.35">${escapeHtml(p.name)}</div>
+          <div class="muted small" style="margin-top:5px">${escapeHtml(p.agency)} · ${escapeHtml(p.division)}, ${escapeHtml(p.district)}</div>
+          <div class="detail-grid">
+            <div class="detail-item"><small>SLRAMS reference</small><strong>${escapeHtml(p.slramsId)}</strong></div>
+            <div class="detail-item"><small>Road / project</small><strong>${escapeHtml(p.road)}</strong></div>
+            <div class="detail-item"><small>Current stage</small><strong>${escapeHtml(p.phase)}</strong></div>
+            <div class="detail-item"><small>Project area</small><strong>${p.areaHa} ha</strong></div>
+          </div>
+          <div class="notice-box">Statutory sequence is enforced by role and prerequisite. Stage actions are recorded in the audit trail.</div>
+          <button class="btn btn-light" data-nav="workflow" style="margin-top:13px">View statutory workflow →</button>
+        </div>
+      </section>
+    </div>
+    <div class="two-column">
+      <section class="card map-card"><div class="card-heading"><h2>Lot overview</h2><button class="btn btn-outline" data-nav="lots" style="padding:6px 9px;font-size:9px">Explore lots →</button></div>${lotMap()}</section>
+      <section class="card"><div class="card-heading"><h2>Recent milestones</h2><button class="btn btn-outline" data-nav="audit" style="padding:6px 9px;font-size:9px">Audit trail →</button></div><div class="stage-list">${stages.map((stage) => `<div class="stage-row"><span class="stage-symbol">✓</span><div><strong>${escapeHtml(stage.label)}</strong><small>${escapeHtml(stage.owner)}</small></div><span class="stage-status">${escapeHtml(dateLabel(stage.date))}</span></div>`).join("")}</div></section>
+    </div>
+    <section class="card"><div class="card-heading"><h2>Lots requiring attention</h2><button class="btn btn-outline" data-nav="lots" style="padding:6px 9px;font-size:9px">View all lots →</button></div>${lotTable(appData.lots.filter((lot) => ["High", "Medium"].includes(lot.risk)).slice(0, 5))}</section>`;
+}
+
+function statCard(label, value, foot, icon) {
+  return `<div class="card stat-card"><div class="stat-head">${label}<span class="stat-icon">${icon}</span></div><div class="stat-value">${escapeHtml(value)}</div><div class="stat-foot"><span class="trend">↗</span> ${escapeHtml(foot)}</div></div>`;
+}
+
+function lotMap() {
+  const points = appData.lots.map((lot) => {
+    const [x, y] = lot.coordinates;
+    const color = lot.risk === "High" ? "#d46d5c" : lot.risk === "Medium" ? "#d8aa4d" : "#4f9b72";
+    return `<g class="map-lot" data-lot="${escapeHtml(lot.id)}" tabindex="0" role="button" aria-label="${escapeHtml(lot.id + " " + lot.status)}"><circle cx="${x}%" cy="${y}%" r="8" fill="${color}" opacity=".18"/><circle cx="${x}%" cy="${y}%" r="3.1" fill="${color}"/><title>${escapeHtml(lot.id)} · ${escapeHtml(lot.status)}</title></g>`;
+  }).join("");
+  return `<div class="map-wrap"><svg class="lot-map" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Schematic lot map. Not a cadastral or legal survey."><path d="M5 46 Q23 28 40 39 T72 30 T96 38 M10 68 Q28 52 49 67 T89 59 M18 14 Q21 38 14 92 M42 8 Q49 34 43 92 M68 12 Q61 48 73 91 M86 10 Q79 48 92 90" fill="none" stroke="#d7e1d7" stroke-width=".8" stroke-dasharray="2 1.7"/><path d="M3 53 Q25 35 40 46 T71 37 T98 45" fill="none" stroke="#92b9a2" stroke-width="2.2" stroke-linecap="round"/>${points}</svg><div class="map-legend"><span><i class="legend-dot" style="background:#4f9b72"></i>On track</span><span><i class="legend-dot" style="background:#d8aa4d"></i>Needs review</span><span><i class="legend-dot" style="background:#d46d5c"></i>High risk</span><span style="margin-left:auto">Schematic view · Not for legal use</span></div></div>`;
+}
+
+function lotTable(lots) {
+  if (!lots.length) return `<div class="empty-state">No matching lots found.</div>`;
+  return `<div class="table-wrap"><table class="table"><thead><tr><th>Lot reference</th><th>Owner / claimant</th><th>Survey plan</th><th>Area</th><th>Current stage</th><th>Risk</th></tr></thead><tbody>${lots.map((lot) => `<tr data-lot-row="${escapeHtml(lot.id)}" tabindex="0" role="button" aria-label="Open details for ${escapeHtml(lot.id)}"><td><span class="text-link">${escapeHtml(lot.id)}</span></td><td>${escapeHtml(lot.owner)}</td><td>${escapeHtml(lot.plan)}</td><td>${lot.area.toFixed(2)} ha</td><td>${escapeHtml(lot.stage)}</td><td>${pill(lot.risk)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
+function acquisitionsPage() {
+  const p = project();
+  return `${pageHead("Acquisitions", "Projects, schemes, road references and parcel progress.", button("＋ New acquisition", "new-acquisition", "primary"))}
+    <div class="stats-grid">${statCard("Active projects", "12", "Across 6 districts", "▤")}${statCard("Project lots", p.lotsTotal, "In selected project", "⌖")}${statCard("Completed", p.lotsAcquired, "Lots vested or acquired", "✓")}${statCard("Expedited route", "2", "Section 38A enabled", "◷")}</div>
+    <div class="toolbar"><div class="toolbar-group"><select class="filter-select"><option>All projects</option><option>Active</option><option>Closed</option></select><select class="filter-select"><option>All routes</option><option>Normal</option><option>Expedited · 38A</option></select></div>${button("Export list", "export", "outline")}</div>
+    <section class="card"><div class="card-heading"><h2>Project register</h2><span>Showing selected demonstration project</span></div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Project / reference</th><th>Agency</th><th>District</th><th>Lots</th><th>Route</th><th>Current stage</th><th>Progress</th></tr></thead><tbody><tr><td><a href="#workflow" class="text-link">${escapeHtml(p.name)}</a><div class="muted small">${escapeHtml(p.id)} · SLRAMS ${escapeHtml(p.slramsId)}</div></td><td>${escapeHtml(p.agency)}</td><td>${escapeHtml(p.district)}</td><td>${p.lotsAcquired}/${p.lotsTotal}</td><td><span class="route-label">${p.route === "expedited" ? "38A EXPEDITED" : "NORMAL"}</span></td><td>${escapeHtml(p.phase)}</td><td>${overallProgress()}%</td></tr></tbody></table></div></section>`;
+}
+
+function workflowPage() {
+  const applicable = appData.stages.filter((stage) => stage.branch !== "expedited" || project().route === "expedited");
+  const isCurrentRole = (stage) => stage.roles.includes(sessionUser.role);
+  let lastGroup = "";
+  const htmlGroups = applicable.map((stage) => {
+    const heading = stage.group === lastGroup ? "" : `<div class="workflow-group-title">${escapeHtml(stage.group)}</div>`;
+    lastGroup = stage.group;
+    return `${heading}<div class="workflow-stage"><div class="stage-num ${stage.status}">${stage.status === "complete" ? "✓" : stage.id.replace("s", "")}</div><div><div class="stage-name">${escapeHtml(stage.label)}</div><div class="stage-owner">Responsible: ${escapeHtml(stage.owner)}</div></div>${pill(stage.status.replace("_", " "))}<div class="stage-action">${stage.status === "in_progress" && isCurrentRole(stage) ? `<button class="btn btn-primary" data-stage-complete="${escapeHtml(stage.id)}" style="padding:6px 8px;font-size:8px">Complete</button>` : stage.status === "pending" && isCurrentRole(stage) && appData.stages.find((item) => item.status === "in_progress")?.id === stage.id ? `<button class="btn btn-outline" data-stage-start="${escapeHtml(stage.id)}" style="padding:6px 8px;font-size:8px">Start</button>` : ""}</div></div>`;
+  }).join("");
+  return `${pageHead("Statutory workflow", "Ordered milestones, role ownership and auditable stage gates.", `<span class="route-label">${project().route === "expedited" ? "SECTION 38A EXPEDITED" : "NORMAL ACQUISITION"}</span>`)}
+    <div class="alert-banner"><span class="alert-symbol">§</span><div><strong>Statutory sequence active</strong> · Only the assigned role may start or complete the current stage. A completion note is required and written to the audit trail.</div></div>
+    <div class="workflow-layout"><section class="card"><div class="card-heading"><h2>Acquisition milestones</h2><span>${completedStages()} / ${applicable.filter((stage) => stage.status !== "not_configured").length} configured milestones complete</span></div><div>${htmlGroups}</div><div class="notice-box" style="margin:12px 14px 14px">Sections labeled "procedure mapping required" are visible placeholders, not approved statutory steps. Map them against the requirements PDF and authorized legal guidance before operational use.</div></section>
+    <aside class="workflow-side"><section class="card"><div class="card-heading"><h2>Current assignment</h2></div><div class="card-pad"><div class="eyebrow" style="color:#688477">${escapeHtml(project().id)}</div><div style="font:700 14px Manrope,sans-serif;margin-top:8px">${escapeHtml(project().phase)}</div><p class="muted small">The next action belongs to the stage's assigned role. You are signed in as <strong>${escapeHtml(sessionUser.roleLabel)}</strong>.</p><div class="notice-box">This interface demonstrates sequence and separation of duties. Confirm statutory interpretation and notice periods with authorized counsel before operational use.</div></div></section>
+    <section class="card" style="margin-top:13px"><div class="card-heading"><h2>Recent stage activity</h2></div><div class="activity-list">${appData.audit.filter((event) => event.type === "workflow").slice(0, 4).map(activityMarkup).join("")}</div></section></aside></div>`;
+}
+
+function activityMarkup(event) {
+  return `<div class="activity-item"><div class="activity-mark">✓</div><div class="activity-copy"><strong>${escapeHtml(event.action)}</strong><small>${escapeHtml(event.actor)} · ${escapeHtml(dateLabel(event.at))} · ${escapeHtml(event.reference)}</small></div></div>`;
+}
+
+function lotsPage() {
+  return `${pageHead("Lots & tracing", "Survey references, claimant interests and parcel-level acquisition state.", button("＋ Add lot", "add-lot", "primary"))}
+    <div class="toolbar"><div class="toolbar-group"><input class="input" id="lot-filter" style="width:220px;height:33px;font-size:9px" placeholder="Filter by lot, owner or plan…"><select class="filter-select" id="lot-status-filter"><option value="">All statuses</option>${[...new Set(appData.lots.map((lot) => lot.status))].map((status) => `<option>${escapeHtml(status)}</option>`).join("")}</select><select class="filter-select" id="lot-risk-filter"><option value="">All risk levels</option><option>Low</option><option>Medium</option><option>High</option></select></div><span class="muted small">${appData.lots.length} demonstration lots</span></div>
+    <div class="two-column"><section class="card map-card"><div class="card-heading"><h2>Spatial overview</h2><span>Tap a marker to open lot detail</span></div>${lotMap()}</section><section class="card"><div class="card-heading"><h2>Tracing summary</h2></div><div class="progress-wrap"><div class="progress-copy"><strong>82%</strong><span>Advanced tracing reviewed</span></div><div class="progress-track"><div class="progress-fill" style="width:82%"></div></div><div class="detail-grid"><div class="detail-item"><small>Plans received</small><strong>18 / 22</strong></div><div class="detail-item"><small>Lots surveyed</small><strong>105 / 128</strong></div></div></div><div class="notice-box" style="margin:0 16px 16px">Map is a schematic UI preview, not cadastral geometry or a legal survey plan.</div></section></div>
+    <div class="lot-grid" id="lot-grid">${appData.lots.map(lotCard).join("")}</div>`;
+}
+
+function lotCard(lot) {
+  return `<article class="card lot-card" data-lot-card="${escapeHtml(lot.id)}" tabindex="0"><div class="lot-top"><div class="lot-code">${escapeHtml(lot.id)} <span class="muted">· ${escapeHtml(lot.plan)}</span></div>${pill(lot.risk)}</div><div class="lot-owner">${escapeHtml(lot.owner)}</div><div class="lot-meta">${lot.area.toFixed(2)} ha · ${escapeHtml(lot.landUse)}</div><div class="lot-progress"><div style="width:${lotProgress(lot)}%"></div></div><div class="lot-foot"><span>${escapeHtml(lot.status)}</span><strong>${escapeHtml(lot.stage)}</strong></div></article>`;
+}
+function lotProgress(lot) { return /payment|possession|award|court/i.test(lot.status) ? 78 : /survey|objection/i.test(lot.status) ? 52 : 27; }
+
+function claimantsPage() {
+  return `${pageHead("Claimants", "Claim records, preferred language, nominees and evidence checklist.", button("＋ Register claimant", "register-claimant", "primary"))}
+    <div class="toolbar"><div class="toolbar-group"><input class="input" id="claimant-filter" style="width:230px;height:33px;font-size:9px" placeholder="Search name or claim reference…"><select class="filter-select"><option>All statuses</option><option>Under inquiry</option><option>Objection review</option><option>Payment processing</option></select></div><button class="btn btn-outline" data-nav="public-lookup">Public lookup preview ↗</button></div>
+    <div class="two-column"><section class="card"><div class="card-heading"><h2>Claim register</h2><span>${appData.claimants.length} seeded demo claimants</span></div><div class="table-wrap"><table class="table" id="claimant-table"><thead><tr><th>Claimant</th><th>Claim ref</th><th>Lot</th><th>Claim type</th><th>Status</th><th>Language</th><th>Updated</th></tr></thead><tbody>${appData.claimants.map((claimant) => `<tr data-claimant-row="${escapeHtml(claimant.id)}" tabindex="0" role="button" aria-label="Open claim profile for ${escapeHtml(claimant.name)}"><td><strong>${escapeHtml(claimant.name)}</strong></td><td>${escapeHtml(claimant.id)}</td><td>${escapeHtml(claimant.lot)}</td><td>${escapeHtml(claimant.claim)}</td><td>${pill(claimant.status)}</td><td>${escapeHtml(claimant.language)}</td><td>${escapeHtml(dateLabel(claimant.updated))}</td></tr>`).join("")}</tbody></table></div></section>
+    <aside><div class="card claimant-card"><div class="claimant-header"><div class="claimant-avatar">CL</div><div><div class="claimant-name">Claimant profile</div><div class="claimant-ref">Select a claim to inspect</div></div></div><div class="detail-grid"><div class="detail-item"><small>Preferred language</small><strong>Sinhala · Tamil · English</strong></div><div class="detail-item"><small>Nominee support</small><strong>Recorded per claim</strong></div></div><div class="notice-box">Identity documents and NICs are never shown in this register. Use role-authorized records handling for evidence attachments.</div></div><div class="card" style="margin-top:13px"><div class="card-heading"><h2>Privacy by design</h2></div><div class="card-pad muted small">Public lookups return claim reference, stage status and lot reference only. They never return claimant identity, contact, bank or compensation data.</div></div></aside></div>`;
+}
+
+function objectionsPage() {
+  return `${pageHead("Objections & inquiry", "Hearing schedules, representations, evidence and inquiry outcomes.", button("＋ Record objection", "record-objection", "primary"))}
+    <div class="stats-grid">${statCard("Open objections", appData.objections.length, "Across active lots", "⚖")}${statCard("Next hearing", "12 Jan", "LOT-003 · Matara", "◷")}${statCard("Evidence requests", "4", "Awaiting response", "▤")}${statCard("Court referrals", "1", "LOT-007", "§")}</div>
+    <section class="card"><div class="card-heading"><h2>Objections and inquiries</h2><span>Claimant rights and hearing trail</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Reference</th><th>Lot / claimant</th><th>Issue type</th><th>Filed</th><th>Hearing</th><th>Status</th><th>Owner</th></tr></thead><tbody>${appData.objections.map((o) => `<tr><td><a class="text-link" href="#legal">${escapeHtml(o.id)}</a></td><td>${escapeHtml(o.lot)}<div class="muted small">${escapeHtml(o.claimant)}</div></td><td>${escapeHtml(o.type)}</td><td>${escapeHtml(dateLabel(o.filed))}</td><td>${escapeHtml(dateLabel(o.hearing))}</td><td>${pill(o.status)}</td><td>${escapeHtml(o.owner)}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="notice-box" style="margin-top:13px">Procedural deadlines and inquiry outcomes must be validated by the responsible statutory officer. This demo does not calculate legal time limits.</div>`;
+}
+
+function valuationPage() {
+  return `${pageHead("Valuation & awards", "Assessment inputs, valuation review, awards and appeal readiness.", button("＋ New valuation", "new-valuation", "primary"))}
+    <div class="stats-grid">${statCard("Valuations submitted", "96", "Of 128 project lots", "◈")}${statCard("Awaiting review", "18", "Valuation officer queue", "◷")}${statCard("Awards prepared", "72", "Review before issue", "▤")}${statCard("Referred to court", "1", "Disputed compensation", "§")}</div>
+    <section class="card"><div class="card-heading"><h2>Sample award register</h2><span>Fictional values for demo only</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Lot / claimant</th><th>Land use</th><th>Valuation status</th><th>Offer / award</th><th>Objection</th><th>Stage</th></tr></thead><tbody>${appData.lots.slice(0, 6).map((lot, index) => `<tr><td><strong>${escapeHtml(lot.id)}</strong><div class="muted small">${escapeHtml(lot.owner)}</div></td><td>${escapeHtml(lot.landUse)}</td><td>${pill(index < 3 ? "Reviewed" : "Awaiting review")}</td><td>${money([6400000, 8750000, 5200000, 6800000, 3950000, 4250000][index])}</td><td>${index === 2 ? pill("Objection filed") : "—"}</td><td>${escapeHtml(lot.stage)}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="notice-box" style="margin-top:13px">All figures shown are fabricated demonstration data. Statutory assessment methods, valuation authority and appeal deadlines require the governing documents and agency approval.</div>`;
+}
+
+function compensationPage() {
+  return `${pageHead("Compensation", "Voucher preparation, approvals, payment and court deposits.", button("＋ Prepare voucher", "prepare-voucher", "primary"))}
+    <div class="stats-grid">${statCard("Pending approval", "8", "Accounts queue", "◷")}${statCard("Paid this month", money(124500000), "Demonstration total", "↗")}${statCard("Court deposits", "3", "Disputed / unclaimed", "§")}${statCard("Beneficiary checks", "5", "Verification required", "✓")}</div>
+    <section class="card"><div class="card-heading"><h2>Voucher register</h2><span>All sample amounts are fictional</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Voucher</th><th>Lot / claimant</th><th>Type</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody>${appData.payments.map((item) => `<tr><td class="text-link">${escapeHtml(item.voucher)}</td><td>${escapeHtml(item.lot)}<div class="muted small">${escapeHtml(item.claimant)}</div></td><td>${escapeHtml(item.type)}</td><td>${item.amount ? money(item.amount) : "Held for court"}</td><td>${pill(item.status)}</td><td>${escapeHtml(dateLabel(item.date))}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="notice-box" style="margin-top:13px">Never use this demonstration interface to transmit actual banking details or initiate payments. Financial integrations are intentionally not configured.</div>`;
+}
+
+function legalPage() {
+  return `${pageHead("Appeals & legal", "Objection hearings, court referrals, appeal decisions and legal recordkeeping.", button("＋ Add legal matter", "add-legal", "primary"))}
+    <div class="stats-grid">${statCard("Active matters", "4", "Objections and appeals", "§")}${statCard("Hearings scheduled", "2", "Next: 12 Jan 2027", "◷")}${statCard("Court referral", "1", "LOT-007 · Matara", "⚖")}${statCard("Documents due", "3", "Evidence / response", "▤")}</div>
+    <section class="card"><div class="card-heading"><h2>Legal matter register</h2><span>Access restricted by role in operational deployment</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Reference</th><th>Lot / claimant</th><th>Matter</th><th>Next date</th><th>Status</th><th>Responsible</th></tr></thead><tbody>${appData.objections.map((o) => `<tr><td class="text-link">MAT/LA/${escapeHtml(o.id.slice(-3))}/2026</td><td>${escapeHtml(o.lot)} · ${escapeHtml(o.claimant)}</td><td>${escapeHtml(o.type)}</td><td>${escapeHtml(dateLabel(o.hearing))}</td><td>${pill(o.status)}</td><td>${escapeHtml(o.owner)}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="notice-box" style="margin-top:13px">Case numbers, court names and hearing dates in this demo are illustrative. Legal advice and case filings must be handled through approved channels.</div>`;
+}
+
+function resettlementPage() {
+  return `${pageHead("Possession & resettlement", "Taking possession, vesting, relocation support and retention readiness.", button("＋ Add possession record", "add-possession", "primary"))}
+    <div class="stats-grid">${statCard("Possession notices", "84", "Of 128 lots", "⌂")}${statCard("Vesting orders", "72", "Lots legally acquired", "✓")}${statCard("Resettlement plans", "11", "Households identified", "♙")}${statCard("Retention records", "2", "Ready for close-out", "▤")}</div>
+    <div class="two-column"><section class="card"><div class="card-heading"><h2>Possession & vesting progress</h2><span>Section 24–44 close-out</span></div><div class="stage-list">${[["Section 24 · Possession authority","84 notices"],["Section 25 · Taking possession","72 lots"],["Section 26 · Vesting preparation","72 files"],["Section 38A · Urgent possession","Expedited route"],["Section 38 · Vesting order","72 orders"],["Section 39 · Vesting publication","69 published"],["Section 43 · Resettlement","11 plans"],["Section 44 · Records retention","2 closed"]].map(([label, value], i) => `<div class="stage-row"><span class="stage-symbol ${i > 3 ? "pending" : ""}">${i < 4 ? "✓" : "·"}</span><div><strong>${label}</strong><small>${value} · ${i < 4 ? "in progress" : "queued"}</small></div>${pill(i < 4 ? "In progress" : "Pending")}</div>`).join("")}</div></section>
+    <section class="card"><div class="card-heading"><h2>Resettlement safeguards</h2></div><div class="card-pad"><div class="notice-box">Demo summary only. Household eligibility, displacement impacts, livelihood restoration and resettlement entitlements must follow the approved project framework and current law.</div><div class="detail-grid"><div class="detail-item"><small>Households identified</small><strong>11</strong></div><div class="detail-item"><small>Plans reviewed</small><strong>7 / 11</strong></div><div class="detail-item"><small>Relocation support</small><strong>3 open actions</strong></div><div class="detail-item"><small>Retention archive</small><strong>2 files closed</strong></div></div></div></section></div>`;
+}
+
+function auditPage() {
+  return `${pageHead("Audit trail", "Append-only record of workflow actions and key file events.", `<span class="route-label">${escapeHtml(sessionUser.roleLabel.toUpperCase())}</span>`)}
+    <section class="card"><div class="card-heading"><h2>Project activity log</h2><span>Newest first · ${appData.audit.length} events</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Date / time</th><th>Actor / role</th><th>Action</th><th>Reference</th><th>Category</th></tr></thead><tbody>${appData.audit.map((event) => `<tr><td>${escapeHtml(new Date(event.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }))}</td><td>${escapeHtml(event.actor)}</td><td>${escapeHtml(event.action)}</td><td class="audit-ref">${escapeHtml(event.reference)}</td><td>${pill(event.type)}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="notice-box" style="margin-top:13px">The demo API appends workflow events to its local data store. Production audit records should be tamper-evident, permission-scoped, monitored and retained under approved schedules.</div>`;
+}
+
+function bindPageActions() {
+  document.querySelectorAll("[data-nav]").forEach((button) => button.addEventListener("click", () => navigateTo(button.dataset.nav)));
+  document.querySelectorAll("[data-action]").forEach((button) => button.addEventListener("click", () => handleAction(button.dataset.action)));
+  document.querySelectorAll("[data-stage-complete]").forEach((button) => button.addEventListener("click", () => showStageModal(button.dataset.stageComplete, "complete")));
+  document.querySelectorAll("[data-stage-start]").forEach((button) => button.addEventListener("click", () => mutateStage(button.dataset.stageStart, "start", "")));
+  document.querySelectorAll("[data-lot-card], [data-lot]").forEach((element) => element.addEventListener("click", () => openLot(element.dataset.lotCard || element.dataset.lot)));
+  document.querySelectorAll("[data-lot-row]").forEach((element) => {
+    element.addEventListener("click", () => openLot(element.dataset.lotRow));
+    element.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openLot(element.dataset.lotRow); } });
+  });
+  document.querySelectorAll("[data-claimant-row]").forEach((element) => {
+    element.addEventListener("click", () => showClaimant(element.dataset.claimantRow));
+    element.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showClaimant(element.dataset.claimantRow); } });
+  });
+  const lotFilter = document.querySelector("#lot-filter");
+  const lotStatus = document.querySelector("#lot-status-filter");
+  const lotRisk = document.querySelector("#lot-risk-filter");
+  const filterLots = () => {
+    document.querySelectorAll("[data-lot-card]").forEach((card) => {
+      const lot = appData.lots.find((item) => item.id === card.dataset.lotCard);
+      const q = lotFilter.value.toLowerCase();
+      card.hidden = !(`${lot.id} ${lot.owner} ${lot.plan}`.toLowerCase().includes(q) && (!lotStatus.value || lot.status === lotStatus.value) && (!lotRisk.value || lot.risk === lotRisk.value));
+    });
+  };
+  lotFilter?.addEventListener("input", filterLots);
+  lotStatus?.addEventListener("change", filterLots);
+  lotRisk?.addEventListener("change", filterLots);
+  document.querySelector("#claimant-filter")?.addEventListener("input", (event) => {
+    const q = event.target.value.toLowerCase();
+    document.querySelectorAll("[data-claimant-row]").forEach((row) => {
+      const claimant = appData.claimants.find((item) => item.id === row.dataset.claimantRow);
+      row.hidden = !`${claimant.name} ${claimant.id} ${claimant.lot}`.toLowerCase().includes(q);
+    });
+  });
+}
+
+function handleAction(action) {
+  const forms = {
+    "new-acquisition": ["New acquisition", "Create a project record", [["Project name", "name"], ["SLRAMS reference", "slramsId"], ["Road / project", "road"], ["District", "district"]]],
+    "add-lot": ["Add project lot", "Register a parcel for tracing and claim review", [["Lot reference", "lot"], ["Survey plan", "plan"], ["Claimant name", "owner"], ["Area (hectares)", "area"]]],
+    "register-claimant": ["Register claimant", "Record the minimum claimant profile for the acquisition file", [["Claimant name", "name"], ["Lot reference", "lot"], ["Claim type", "claim"], ["Preferred language", "language"], ["Nominee (optional)", "nominee"]]],
+    "record-objection": ["Record objection", "Create an objection or inquiry record", [["Lot reference", "lot"], ["Claimant", "claimant"], ["Issue type", "type"], ["Hearing date", "hearing"]]],
+    "new-valuation": ["Start valuation", "Create a valuation assessment record", [["Lot reference", "lot"], ["Assessment reference", "reference"], ["Valuation officer", "officer"]]],
+    "prepare-voucher": ["Prepare compensation voucher", "Start a draft voucher for accounts review", [["Lot reference", "lot"], ["Claimant", "claimant"], ["Voucher reference", "voucher"]]],
+    "add-legal": ["Add legal matter", "Create a case or appeal register entry", [["Case reference", "reference"], ["Lot reference", "lot"], ["Matter", "type"], ["Next date", "date"]]],
+    "add-possession": ["Add possession record", "Record a possession or resettlement follow-up", [["Lot reference", "lot"], ["Action", "action"], ["Responsible officer", "officer"]]]
+  };
+  if (action === "export") {
+    const csv = ["Lot,Owner,Plan,Area ha,Stage,Risk", ...appData.lots.map((lot) => [lot.id, lot.owner, lot.plan, lot.area, lot.stage, lot.risk].map((value) => `"${String(value).replace(/"/g, '""')}"`).join(","))].join("\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    link.download = `${project().id}-lots-demo.csv`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+    return;
+  }
+  const [title, subtitle, fields] = forms[action] || ["Action", "Action is available in the operational build.", []];
+  openModal(title, `<p class="muted small">${escapeHtml(subtitle)}</p>${fields.map(([label, name]) => `<label class="label" for="modal-${name}">${escapeHtml(label)}</label><input class="input" id="modal-${name}" name="${name}" ${name === "hearing" || name === "date" ? 'type="date"' : ""} ${name !== "nominee" ? "required" : ""}>`).join("")}<div class="notice-box" style="margin-top:13px">Demo mode: form entry is not submitted to an authoritative register.</div>`, () => {
+    showToast("Demo form only — no authoritative record was created.");
+  });
+}
+
+function openModal(title, body, onSubmit) {
+  modalHandler = onSubmit;
+  app.insertAdjacentHTML("beforeend", `<div class="modal-backdrop" id="modal-backdrop"><form class="modal" id="action-modal"><div class="modal-head"><h2>${escapeHtml(title)}</h2><button type="button" class="modal-close" id="modal-close" aria-label="Close">×</button></div>${body}<div class="modal-actions"><button type="button" class="btn btn-outline" id="modal-cancel">Cancel</button><button type="submit" class="btn btn-primary">Save draft</button></div></form></div>`);
+  const close = () => document.querySelector("#modal-backdrop")?.remove();
+  document.querySelector("#modal-close").addEventListener("click", close);
+  document.querySelector("#modal-cancel").addEventListener("click", close);
+  document.querySelector("#modal-backdrop").addEventListener("click", (event) => { if (event.target.id === "modal-backdrop") close(); });
+  document.querySelector("#action-modal").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget).entries());
+    close();
+    modalHandler?.(values);
+  });
+}
+
+function navigateTo(destination) {
+  if (destination === "public-lookup") {
+    location.hash = "#public-lookup";
+    renderLookup();
+    return;
+  }
+  activeNav = navItems.some(([id]) => id === destination) ? destination : "overview";
+  location.hash = `#${activeNav}`;
+  document.querySelector("#sidebar")?.classList.remove("open");
+  renderShell();
+}
+
+function showStageModal(stageId) {
+  const stage = appData.stages.find((item) => item.id === stageId);
+  openModal("Complete statutory stage", `<p class="muted small">${escapeHtml(stage.label)}</p><label class="label" for="stage-note">Completion note <span class="muted">(required)</span></label><input id="stage-note" class="input" name="note" required placeholder="Record the evidence / decision reference"><div class="notice-box" style="margin-top:12px">This action updates the workflow state and appends an audit event. It cannot be undone in the demo.</div>`, (values) => {
+    mutateStage(stageId, "complete", String(values.note || "").trim());
+  });
+}
+
+async function mutateStage(stageId, action, note) {
+  try {
+    const response = await request(`/api/workflow/${encodeURIComponent(stageId)}/${action}`, { method: "POST", body: JSON.stringify({ note }) });
+    appData = response.data;
+    showToast(response.message);
+    renderShell();
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+function openLot(lotId) {
+  const lot = appData.lots.find((item) => item.id === lotId);
+  if (!lot) return;
+  const claimant = appData.claimants.find((item) => item.lot === lot.id);
+  openModal(`${escapeHtml(lot.id)} · Lot detail`, `<div class="claimant-header"><div class="claimant-avatar">${escapeHtml(initials(lot.owner))}</div><div><div class="claimant-name">${escapeHtml(lot.owner)}</div><div class="claimant-ref">${escapeHtml(lot.plan)} · ${lot.area.toFixed(2)} ha</div></div>${pill(lot.risk)}</div><div class="detail-grid"><div class="detail-item"><small>Land use</small><strong>${escapeHtml(lot.landUse)}</strong></div><div class="detail-item"><small>Lot status</small><strong>${escapeHtml(lot.status)}</strong></div><div class="detail-item"><small>Current stage</small><strong>${escapeHtml(lot.stage)}</strong></div><div class="detail-item"><small>Claimant reference</small><strong>${claimant ? escapeHtml(claimant.id) : "Not linked"}</strong></div></div><div class="notice-box">Schematic lot records are fictional demo data. Cadastral boundaries and owner identity must be validated from authoritative sources.</div>`, () => {});
+  document.querySelector(".modal-actions").innerHTML = `<button type="button" class="btn btn-outline" id="modal-cancel">Close</button><button type="button" class="btn btn-primary" data-nav="claimants">Open claimant register</button>`;
+  document.querySelector("#modal-cancel").addEventListener("click", () => document.querySelector("#modal-backdrop").remove());
+  document.querySelector("[data-nav='claimants']").addEventListener("click", () => { document.querySelector("#modal-backdrop").remove(); activeNav = "claimants"; location.hash = "#claimants"; renderShell(); });
+}
+
+function showClaimant(claimantId) {
+  const claimant = appData.claimants.find((item) => item.id === claimantId);
+  if (!claimant) return;
+  openModal(`${escapeHtml(claimant.name)} · Claim profile`, `<div class="claimant-header"><div class="claimant-avatar">${escapeHtml(initials(claimant.name))}</div><div><div class="claimant-name">${escapeHtml(claimant.name)}</div><div class="claimant-ref">${escapeHtml(claimant.id)} · ${escapeHtml(claimant.lot)}</div></div>${pill(claimant.status)}</div><div class="detail-grid"><div class="detail-item"><small>Claim type</small><strong>${escapeHtml(claimant.claim)}</strong></div><div class="detail-item"><small>Preferred language</small><strong>${escapeHtml(claimant.language)}</strong></div><div class="detail-item"><small>Nominee</small><strong>${escapeHtml(claimant.nominee)}</strong></div><div class="detail-item"><small>Evidence documents</small><strong>${claimant.documents} registered</strong></div></div><div class="document-row"><span>Title / deed evidence</span>${pill("Received")}</div><div class="document-row"><span>Identity verification</span>${pill("Staff-only")}</div><div class="document-row"><span>Nominee authorization</span>${pill(claimant.nominee === "None" ? "Not applicable" : "Received")}</div><div id="attachment-list"></div><input id="evidence-input" type="file" accept=".pdf,.png,.jpg,.jpeg" multiple hidden><div class="notice-box" style="margin-top:13px">Demo only: selected files stay in this browser session; no file content is uploaded or stored. Never select real claimant evidence here.</div>`, () => {});
+  document.querySelector("#modal-cancel").addEventListener("click", () => document.querySelector("#modal-backdrop").remove());
+  document.querySelector(".modal-actions .btn-light").addEventListener("click", () => document.querySelector("#evidence-input").click());
+  document.querySelector("#evidence-input").addEventListener("change", (event) => {
+    const files = Array.from(event.target.files || []);
+    document.querySelector("#attachment-list").innerHTML = files.map((file) => `<div class="document-row"><span>${escapeHtml(file.name)} <span class="muted">(${(file.size / 1024).toFixed(0)} KB · local demo selection)</span></span>${pill("Selected")}</div>`).join("");
+  });
+}
+
+function showToast(message, error = false) {
+  document.querySelector(".toast")?.remove();
+  const toast = document.createElement("div");
+  toast.className = `toast${error ? " error" : ""}`;
+  toast.textContent = message;
+  document.body.append(toast);
+  setTimeout(() => toast.remove(), 3500);
+}
+
+async function logout() {
+  try { await request("/api/logout", { method: "POST", body: "{}" }); } catch { /* The local demo session can expire independently. */ }
+  sessionUser = null;
+  appData = null;
+  location.hash = "#login";
+  renderLogin();
+}
+
+window.addEventListener("hashchange", () => {
+  const currentRoute = route();
+  if (currentRoute === "public-lookup") {
+    renderLookup();
+    return;
+  }
+  if (!sessionUser) {
+    renderLogin();
+    return;
+  }
+  activeNav = navItems.some(([id]) => id === currentRoute) ? currentRoute : "overview";
+  renderShell();
+});
+
+boot();
