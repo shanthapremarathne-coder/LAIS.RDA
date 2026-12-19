@@ -20,7 +20,7 @@ The server binds to loopback only. Keep it local; it is not intended to be expos
 
 The login screen lets you select an organizational role without a password. Available staff roles are Acquisition Officer, Lands Division, Highway / Project, Survey, Valuation, Line Ministry, Land Ministry, Legal, and Accounts. The Public / Claimant role opens the public status-lookup view.
 
-The public lookup accepts only fictional seed NICs, for example `000000000V`. Its response contains a claim reference, lot reference, status, preferred language and update date—not claimant name, NIC, contact details, identity documents, bank details or compensation amounts.
+The public lookup accepts only fictional seed NICs, for example `000000000V`. Its response contains a claim reference, lot reference, status, preferred language and update date—not claimant name, NIC, contact details, identity documents, bank details or compensation amounts. Staff app-data responses omit raw NIC values; lookup matching happens server-side.
 
 ## Included workflows
 

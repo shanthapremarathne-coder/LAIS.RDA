@@ -60,6 +60,14 @@ try {
     Assert-True ($public.status -eq 'Under inquiry') 'Public lookup returns the matching demo claim status'
     Assert-True (-not ($public.PSObject.Properties.Name -contains 'nic') -and -not ($public.PSObject.Properties.Name -contains 'name') -and -not ($public.PSObject.Properties.Name -contains 'amount')) 'Public lookup excludes direct identity and compensation fields'
 
+    $surveySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{"role":"survey"}'
+    $surveyData = Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $surveySession
+    $surveyClaimantsWithNic = @($surveyData.data.claimants | Where-Object { $_.nic })
+    Assert-True ($surveyData.data.claimants.Count -eq $seed.claimants.Count -and $surveyClaimantsWithNic.Count -eq 0) 'Staff app-data response omits raw claimant NIC values'
+    $lookupAfterStaffRead = Invoke-RestMethod -Uri "$baseUrl/api/claimant-lookup" -Method Post -ContentType 'application/json' -Body '{"nic":"000000000V"}'
+    Assert-True ($lookupAfterStaffRead.status -eq $public.status) 'Server-side claimant lookup still works after client data redaction'
+
     $publicSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $publicSession -ContentType 'application/json' -Body '{"role":"public"}'
     $publicIdentity = Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $publicSession

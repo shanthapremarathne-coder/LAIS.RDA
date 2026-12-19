@@ -175,6 +175,7 @@ try {
                 if ($user.role -eq 'public') { Write-JsonResponse $context 403 @{ error = 'Public claimant access is limited to the status lookup.' }; continue }
                 if ($path -eq '/api/app-data' -and $method -eq 'GET') {
                     $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $store.claimants = @($store.claimants | Select-Object id, name, lot, claim, status, language, nominee, documents, updated)
                     Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = $store }
                     continue
                 }
