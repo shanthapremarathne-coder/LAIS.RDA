@@ -49,6 +49,7 @@ try {
 
     $appScript = Invoke-WebRequest -Uri "$baseUrl/app.js" -UseBasicParsing
     Assert-True ($appScript.Content.Contains('window.addEventListener("hashchange"') -and $appScript.Content.Contains('function navigateTo(destination)') -and $appScript.Content.Contains('request("/api/session")')) 'Client-side navigation handles routes and starts from the session endpoint'
+    Assert-True ($appScript.Content.Contains('["record", "submit", "close"]') -and $appScript.Content.Contains('Line Ministry authority decision')) 'Generic workbench actions and dual-approval fields match the server workflow API'
     $seed = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'data\demo-data.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $sectionIds = @($seed.stages | ForEach-Object { $_.id })
     $allSectionsPresent = $true
@@ -56,7 +57,14 @@ try {
         if ($sectionIds -notcontains "s$section") { $allSectionsPresent = $false; break }
     }
     Assert-True $allSectionsPresent 'Workflow represents every statutory section from 2 through 44'
-    Assert-True ($seed.workAreas.Count -eq 28 -and $seed.integrationProviders.Count -ge 8) 'Seed includes all 28 LAM work areas and simulated agency integrations'
+    $areaIds = @($seed.workAreas | ForEach-Object { $_.id })
+    $allWorkAreasPresent = $true
+    for ($areaNumber = 1; $areaNumber -le 28; $areaNumber++) {
+        if ($areaIds -notcontains ('LAM-{0:D3}' -f $areaNumber)) { $allWorkAreasPresent = $false; break }
+    }
+    Assert-True ($allWorkAreasPresent -and $seed.integrationProviders.Count -ge 8) 'Seed includes all numbered LAM 001–028 work areas and simulated agency integrations'
+    $section44 = @($seed.stages | Where-Object { $_.id -eq 's44' })[0]
+    Assert-True ($section44.label -like '*Vesting*' -and $seed.workAreas[21].title -like '*Retention*') 'Section 44 vesting and the separate retention work area are labeled distinctly'
     Assert-Status { Invoke-WebRequest -Uri "$baseUrl/api/app-data" -UseBasicParsing -TimeoutSec 2 } 401 'Protected application API rejects anonymous requests'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/claimant-status" -Method Get } 401 'Claimant status requires a verified session'
     $invalidLogin = New-Object Microsoft.PowerShell.Commands.WebRequestSession
@@ -95,19 +103,31 @@ try {
     $data = Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $staffSession
     Assert-True ($data.data.project.id -eq 'LA-2025-014') 'Role-based login opens the seeded acquisition'
     Assert-True ($data.data.project.name -eq $seed.project.name) 'Project names retain UTF-8 characters in the API'
+    $initiationResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-001","action":"close","fields":{"reference":"INIT-TEST","summary":"Demo initiation complete"}}'
+    Assert-True ($initiationResult.item.status -eq 'Complete' -and $initiationResult.data.acquisitionRequests[0].status -eq 'Complete') 'Generic initiation form submits a server-supported close action'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s11/complete" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"note":"Role check"}' } 403 'A role not assigned to Section 11 cannot complete it'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved"}}' } 403 'Workflow-area actions enforce their assigned roles'
 
     $lineSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body "{`"role`":`"line-ministry`",`"password`":`"$demoPassword`"}"
+    $landsAuthoritySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsAuthoritySession -ContentType 'application/json' -Body "{`"role`":`"lands-division`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Pending","authorityTwo":"Approved","dsDivision":"Beliatta","dsConsent":"Not required","reference":"AUTH-01"}}' } 409 'Section 2 approval requires both authority decisions'
     $storePath = Join-Path $testRoot 'acquisitions.json'
     $gateStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
     $gateStore.project.westernProvince = $true
     [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $gateStore -Depth 20), [System.Text.Encoding]::UTF8)
-    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Western Province","dsConsent":"Pending","reference":"AUTH-02"}}' } 409 'Western Province approval requires DS consent'
-    $authorityResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Western Province","dsConsent":"Granted","reference":"AUTH-03"}}'
-    Assert-True ($authorityResult.item.status -eq 'Approved') 'Dual authority and Western Province DS consent allow Section 2 routing'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Pending","dsDivision":"Western Province","dsConsent":"Granted","reference":"AUTH-DS-SELF"}}' } 403 'Line Ministry cannot self-record external DS consent'
+    $firstAuthority = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Pending","dsDivision":"Western Province","dsConsent":"Pending","reference":"AUTH-02"}}'
+    Assert-True ($firstAuthority.item.status -eq 'Pending Lands Division approval' -and $firstAuthority.item.actorRole -eq 'line-ministry') 'Section 2 records the Line Ministry decision as a distinct first approval'
+    $gateStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $gateStore.project.westernProvince = $false
+    [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $gateStore -Depth 20), [System.Text.Encoding]::UTF8)
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsAuthoritySession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Beliatta","dsConsent":"Not required","reference":"AUTH-DS-OVERRIDE"}}' } 409 'Lands Division cannot change the DS division recorded on the application'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Western Province","dsConsent":"Granted","reference":"AUTH-03"}}' } 403 'Line Ministry cannot self-record the Lands Division approval or DS consent'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsAuthoritySession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Western Province","dsConsent":"Pending","reference":"AUTH-04"}}' } 409 'Western Province Section 2 final approval requires DS consent'
+    $authorityResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsAuthoritySession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved","dsDivision":"Western Province","dsConsent":"Granted","reference":"AUTH-05"}}'
+    Assert-True ($authorityResult.item.status -eq 'Approved' -and $authorityResult.item.actorRole -eq 'lands-division') 'Distinct Lands Division approval and Western Province DS consent complete Section 2 routing'
     $gateStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
     $gateStore.project.westernProvince = $false
     [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $gateStore -Depth 20), [System.Text.Encoding]::UTF8)
@@ -170,20 +190,25 @@ try {
 
     $valuationSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body "{`"role`":`"valuation`",`"password`":`"$demoPassword`"}"
-    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000"}}' } 409 'Award cannot proceed before an approved lot valuation'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000","claimantName":"K. Fernando"}}' } 409 'Award cannot proceed before an approved lot valuation'
     $valuationResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-013","action":"approve","fields":{"lot":"LOT-003","valuationReference":"VAL-003","valuationAmount":"5200000","reportReference":"VR-003"}}'
     Assert-True ($valuationResult.item.status -eq 'Approved') 'Valuation report approval is persisted'
-    $awardResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000"}}'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000"}}' } 400 'Award creation requires a claimant identity'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"-1","claimantName":"K. Fernando"}}' } 400 'Award creation rejects non-positive amounts'
+    $awardResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000","claimantName":"K. Fernando"}}'
     Assert-True ($awardResult.item.status -eq 'Awarded' -and $awardResult.data.awardRecords[0].lot -eq 'LOT-003') 'Section 17 award becomes visible in its saved register'
     $accountsSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body "{`"role`":`"accounts`",`"password`":`"$demoPassword`"}"
-    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","acceptance":"Disputed","voucherReference":"VCH-TEST","amount":"5200000"}}' } 409 'Payment requires claimant acceptance and a voucher reference'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-002","claimantName":"S. Jayawardena","acceptance":"Accepted","voucherReference":"VCH-NO-AWARD","amount":"1000"}}' } 409 'Voucher and payment records require a saved award for that lot'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"K. Fernando","acceptance":"Accepted","voucherReference":"VCH-TEST","amount":"0"}}' } 400 'Payment rejects a zero or invalid amount'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"Other claimant","acceptance":"Accepted","voucherReference":"VCH-TEST","amount":"5200000"}}' } 409 'Payment claimant must match the saved lot award'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"K. Fernando","acceptance":"Disputed","voucherReference":"VCH-TEST","amount":"5200000"}}' } 409 'Payment requires claimant acceptance and a voucher reference'
     $paymentResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"K. Fernando","acceptance":"Accepted","voucherReference":"VCH-TEST","amount":"5200000"}}'
     Assert-True ($paymentResult.item.status -eq 'Paid' -and $paymentResult.data.integrationEvents[0].externalCallMade -eq $false) 'AP payment simulation persists a paid demo record without external calls'
     $paidLot = @($paymentResult.data.lots | Where-Object { $_.id -eq 'LOT-003' })[0]
     Assert-True ($paidLot.status -eq 'Compensation paid' -and $paidLot.stage -eq 'Section 23') 'Payment updates the lot lifecycle status and statutory stage'
-    $newLotResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{"areaId":"LAM-004","action":"record","fields":{"lot":"LOT-011","plan":"Mat/BE/117","owner":"Demo owner","area":"0.22","landUse":"Garden","reference":"TR-011","summary":"Tracing intake"}}'
-    Assert-True ($newLotResult.data.lots[0].id -eq 'LOT-011' -and $newLotResult.data.project.lotsTotal -eq ($seed.project.lotsTotal + 1)) 'Survey lot registration updates the persisted lot register and project count'
+    $newLotResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{"areaId":"LAM-004","action":"record","fields":{"tracingType":"Advanced tracing","lot":"LOT-011","plan":"Mat/BE/117","owner":"Demo owner","area":"0.22","landUse":"Garden","reference":"TR-011","summary":"Tracing intake"}}'
+    Assert-True ($newLotResult.data.lots[0].id -eq 'LOT-011' -and $newLotResult.data.project.lotsTotal -eq ($seed.project.lotsTotal + 1) -and $newLotResult.item.fields.tracingType -eq 'Advanced tracing') 'Survey lot registration persists initial/advanced tracing type with lot and project counts'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-009","action":"record","fields":{"claimantName":"Demo claimant","lot":"LOT-011","claimType":"Ownership","language":"Sinhala","lateClaim":"Yes"}}' } 400 'Late claims require an explanatory reason'
     $newClaimResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-009","action":"record","fields":{"claimantName":"Demo claimant","lot":"LOT-011","claimType":"Ownership","language":"Sinhala","lateClaim":"Yes","lateClaimReason":"Demo filing date explanation"}}'
     Assert-True ($newClaimResult.data.claimants[0].status -eq 'Late claim received' -and -not ($newClaimResult.data.claimants[0].PSObject.Properties.Name -contains 'nic')) 'Late claim registration persists a privacy-safe claimant profile'

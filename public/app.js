@@ -384,7 +384,7 @@ const workflowFieldLabels = {
   owner: "Owner / claimant label", area: "Lot area (hectares)", landUse: "Land use", matter: "Legal matter",
   claimType: "Claim type", nominee: "Nominee / authorization",
   chainageStart: "Chainage start", chainageEnd: "Chainage end", dsDivision: "DS division",
-  authorityOne: "First authority decision", authorityTwo: "Second authority decision", dsConsent: "DS consent",
+  authorityOne: "Line Ministry authority decision", authorityTwo: "Lands Division authority decision", dsConsent: "Divisional Secretary consent",
   lot: "Lot reference", plan: "Survey plan", damageType: "Damage / impact type",   evidence: "Evidence notes",
   noticeDate: "Notice date", route: "Acquisition route", gazetteReference: "Gazette reference", publicationDate: "Publication date",
   language: "Preferred / publication language", publicationChannel: "Publication channel", date: "Date",
@@ -404,7 +404,7 @@ const workflowFieldLabels = {
   integration: "Simulated integration", status: "Demo status", reportType: "Report type", fromDate: "From date",
   toDate: "To date", format: "Export format", documentType: "Document type", deliveryDate: "Delivery date",
   notificationType: "Notification type", recipientRole: "Recipient role", message: "Message", issueType: "Issue type",
-  claimantReference: "Claim reference",
+  claimantReference: "Claim reference", tracingType: "Tracing type",
   priority: "Priority", owner: "Responsible role", lateClaim: "Late claim?"
 };
 const workflowActionChoices = {
@@ -417,6 +417,7 @@ const workflowActionChoices = {
 const workflowFieldOptions = {
   authorityOne: ["Pending", "Approved", "Declined"], authorityTwo: ["Pending", "Approved", "Declined"],
   dsConsent: ["Not required", "Pending", "Granted", "Declined"], route: ["normal", "expedited"],
+  tracingType: ["Initial tracing", "Advanced tracing", "Preliminary plan update"],
   language: ["Sinhala", "Tamil", "English"], publicationChannel: ["Gazette", "Newspaper", "Notice board", "Other"],
   acceptance: ["Accepted", "Disputed", "Not received"], approval: ["Pending", "Approved", "Rejected"],
   appealStatus: ["Open", "Resolved"], priority: ["Low", "Medium", "High"], format: ["CSV", "Register entry"],
@@ -440,14 +441,20 @@ function workflowField(field, preset = {}) {
 function openWorkArea(areaId, preset = {}) {
   const area = appData.workAreas.find((item) => item.id === areaId);
   if (!area) return;
-  const actions = workflowActionChoices[area.id] || ["record", "submit", "complete"];
-  const fields = area.fields.map((field) => workflowField(field, preset)).join("");
+  const actions = workflowActionChoices[area.id] || ["record", "submit", "close"];
+  const pendingAuthority = area.id === "LAM-003"
+    ? appData.workItems.find((item) => item.areaId === "LAM-003" && item.status === "Pending Lands Division approval")
+    : null;
+  const fieldPreset = { ...(pendingAuthority?.fields || {}), ...preset };
+  const fields = area.fields.map((field) => workflowField(field, fieldPreset)).join("");
   const records = appData.workItems.filter((item) => item.areaId === area.id).slice(0, 4);
   const documentRecords = area.id === "LAM-025" ? appData.documentRecords : [];
   const attachmentField = area.id === "LAM-025" ? `<label class="label" for="work-attachment">Attach a document (optional · PDF, PNG, JPEG or UTF-8 text · 5 MiB maximum)</label><input class="input" id="work-attachment" name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt">` : "";
   const savedDocuments = documentRecords.slice(0, 4).map((item) => `<div class="document-row"><span>${escapeHtml(item.documentType)} · ${escapeHtml(item.fileName || item.documentReference)} · ${escapeHtml(item.language)}</span>${item.metadataOnly ? pill("Metadata only") : `<button class="btn btn-outline" type="button" data-document-download="${escapeHtml(item.id)}">Download</button>`}</div>`).join("");
   const message = area.id === "LAM-025"
     ? "Optional attachments are stored in the local demo data directory and are available only to authorized document roles. Use fictional, non-sensitive files."
+    : area.id === "LAM-003"
+      ? "Line Ministry records the first approval. Lands Division must record the distinct second decision; Western Province DS consent is checked before final approval."
     : "Records persist locally and external system results are simulated. The minimum inquiry notice is a configurable 14-day demo policy, not a statutory rule.";
   openModal(`Record · ${area.id}`, `<p class="muted small">${escapeHtml(area.title)}. ${escapeHtml(area.description)}</p><label class="label" for="work-action">Action</label><select class="select" id="work-action" name="action">${actions.map((action) => `<option value="${escapeHtml(action)}" ${preset.action === action ? "selected" : ""}>${escapeHtml(action.replace(/-/g, " "))}</option>`).join("")}</select>${fields}${attachmentField}<div class="notice-box" style="margin-top:13px">${message}</div>${savedDocuments ? `<h3 class="section-title" style="margin-top:16px">Saved documents</h3>${savedDocuments}` : ""}${records.length ? `<h3 class="section-title" style="margin-top:16px">Recent records</h3>${records.map((item) => `<div class="document-row"><span>${escapeHtml(item.action)} · ${escapeHtml(item.summary)}</span>${pill(item.status)}</div>`).join("")}` : ""}`, (values) => saveWorkItem(area.id, values), "Save demo record");
 }

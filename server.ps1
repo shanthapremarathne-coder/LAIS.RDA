@@ -499,11 +499,40 @@ try {
                         Write-JsonResponse $context 404 @{ error = 'The lot reference is not present in this project.' }; continue
                     }
                     if ($action -eq 'approve' -and $areaId -eq 'LAM-003') {
-                        if ($fields['authorityOne'] -ne 'Approved' -or $fields['authorityTwo'] -ne 'Approved') {
-                            Write-JsonResponse $context 409 @{ error = 'Both authority decisions must be approved before this application can proceed.' }; continue
+                        if ($user.role -eq 'line-ministry') {
+                            if ($fields['authorityOne'] -ne 'Approved') {
+                                Write-JsonResponse $context 409 @{ error = 'The Line Ministry authority decision must be approved before routing.' }; continue
+                            }
+                            if ($fields['authorityTwo'] -ne 'Pending') {
+                                Write-JsonResponse $context 403 @{ error = 'Line Ministry cannot record the Lands Division authority decision.' }; continue
+                            }
+                            if (($store.project.westernProvince -or $fields['dsDivision'] -eq 'Western Province') -and $fields['dsConsent'] -eq 'Granted') {
+                                Write-JsonResponse $context 403 @{ error = 'Only Lands Division may record the received Divisional Secretary consent.' }; continue
+                            }
+                        } else {
+                            $priorAuthority = @($store.workItems | Where-Object {
+                                $_.areaId -eq 'LAM-003' -and $_.status -eq 'Pending Lands Division approval' -and
+                                $_.actorRole -eq 'line-ministry' -and $_.fields.authorityOne -eq 'Approved'
+                            } | Select-Object -First 1)
+                            if ($priorAuthority.Count -eq 0) {
+                                Write-JsonResponse $context 409 @{ error = 'A recorded Line Ministry approval is required before the distinct Lands Division decision.' }; continue
+                            }
+                            $applicationDsDivision = [string]$priorAuthority[0].fields.dsDivision
+                            if (-not [string]::IsNullOrWhiteSpace($applicationDsDivision)) {
+                                if (-not [string]::IsNullOrWhiteSpace([string]$fields['dsDivision']) -and $fields['dsDivision'] -ne $applicationDsDivision) {
+                                    Write-JsonResponse $context 409 @{ error = 'The Lands Division decision must use the DS division recorded on the Section 2 application.' }; continue
+                                }
+                                $fields['dsDivision'] = $applicationDsDivision
+                            }
+                            if ($fields['authorityTwo'] -ne 'Approved') {
+                                Write-JsonResponse $context 409 @{ error = 'The Lands Division authority decision must be approved before routing.' }; continue
+                            }
+                            $fields['authorityOne'] = 'Approved'
                         }
                         if (($store.project.westernProvince -or $fields['dsDivision'] -eq 'Western Province') -and $fields['dsConsent'] -ne 'Granted') {
-                            Write-JsonResponse $context 409 @{ error = 'Western Province Divisional Secretary consent is required before approval.' }; continue
+                            if ($user.role -eq 'lands-division') {
+                                Write-JsonResponse $context 409 @{ error = 'Western Province Divisional Secretary consent is required before approval.' }; continue
+                            }
                         }
                     }
                     if ($action -eq 'approve' -and $areaId -eq 'LAM-006') {
@@ -560,6 +589,19 @@ try {
                         $amountValid = [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$depositAmount)
                         if ([string]::IsNullOrWhiteSpace([string]$fields['caseReference']) -or -not $amountValid -or $depositAmount -le 0) {
                             Write-JsonResponse $context 400 @{ error = 'A court case reference and positive deposit amount are required.' }; continue
+                        }
+                    }
+                    $paymentAmount = [decimal]0
+                    if ($areaId -eq 'LAM-017' -and $action -in @('record', 'pay')) {
+                        if (-not [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$paymentAmount) -or $paymentAmount -le 0) {
+                            Write-JsonResponse $context 400 @{ error = 'A positive compensation amount is required.' }; continue
+                        }
+                        if (-not (Test-WorkItemExists $store 'LAM-014' 'award' $lot)) {
+                            Write-JsonResponse $context 409 @{ error = 'An awarded lot is required before a voucher or payment can be recorded.' }; continue
+                        }
+                        $paymentAward = @($store.awardRecords | Where-Object { $_.lot -eq $lot -and $_.status -eq 'Awarded' } | Select-Object -First 1)
+                        if ($paymentAward.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$fields['claimantName']) -or $fields['claimantName'] -ne $paymentAward[0].claimant) {
+                            Write-JsonResponse $context 409 @{ error = 'The payment claimant must match the awarded claimant for this lot.' }; continue
                         }
                     }
                     if ($action -eq 'pay' -and $areaId -eq 'LAM-017' -and ($fields['acceptance'] -ne 'Accepted' -or [string]::IsNullOrWhiteSpace([string]$fields['voucherReference']))) {
@@ -629,12 +671,15 @@ try {
                     }
                     $awardAmount = [decimal]0
                     if ($action -eq 'award' -and $areaId -eq 'LAM-014') {
-                        if (-not [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$awardAmount) -or $awardAmount -le 0) {
-                            Write-JsonResponse $context 400 @{ error = 'A positive award amount is required.' }; continue
+                        if (-not [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$awardAmount) -or $awardAmount -le 0 -or [string]::IsNullOrWhiteSpace([string]$fields['claimantName'])) {
+                            Write-JsonResponse $context 400 @{ error = 'A positive award amount and claimant name are required.' }; continue
                         }
                     }
                     if ($action -eq 'approve' -and $areaId -eq 'LAM-006') { $store.project.route = [string]$fields['route'] }
                     $status = Get-WorkItemStatus $action
+                    if ($action -eq 'approve' -and $areaId -eq 'LAM-003' -and $user.role -eq 'line-ministry') {
+                        $status = 'Pending Lands Division approval'
+                    }
                     $summary = [string]$fields['summary']
                     if ([string]::IsNullOrWhiteSpace($summary)) { $summary = [string]$fields['reference'] }
                     if ([string]::IsNullOrWhiteSpace($summary)) { $summary = "$action · $lot" }
@@ -649,6 +694,7 @@ try {
                         summary = $summary
                         fields = $fields
                         actor = $user.roleLabel
+                        actorRole = $user.role
                         createdAt = (Get-Date).ToString('o')
                     }
                     $attachmentRecord = $null
@@ -743,8 +789,6 @@ try {
                         'LAM-017' {
                             if ($action -eq 'record' -or $action -eq 'pay') {
                                 $paymentStatus = if ($action -eq 'pay') { 'Paid' } else { 'Draft' }
-                                $paymentAmount = [decimal]0
-                                $null = [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$paymentAmount)
                                 Add-StoreRecord $store 'payments' @{
                                     voucher = [string]$fields['voucherReference']; lot = $lot; claimant = [string]$fields['claimantName']
                                     amount = $paymentAmount; type = 'Compensation'; status = $paymentStatus; date = [string]$fields['paymentDate']
