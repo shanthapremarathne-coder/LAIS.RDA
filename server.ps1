@@ -6,6 +6,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $dataFile = Join-Path $DataDirectory 'acquisitions.json'
 $userFile = Join-Path $DataDirectory 'users.json'
+$documentDirectory = Join-Path $DataDirectory 'documents'
+$maximumRequestBytes = 8MB
+$maximumDocumentBytes = 5MB
 $seedFile = Join-Path $PSScriptRoot 'data\demo-data.json'
 $seedUsersFile = Join-Path $PSScriptRoot 'data\demo-users.json'
 $publicDirectory = Join-Path $PSScriptRoot 'public'
@@ -148,6 +151,28 @@ function Add-StoreRecord {
     $Store.$Collection = @($Record) + @($Store.$Collection)
 }
 
+function Get-LotStageOrder {
+    param([string]$Stage)
+    if ($Stage -eq 'Tracing') { return 10 }
+    if ($Stage -eq 'Valuation') { return 160 }
+    if ($Stage -eq 'Retention') { return 460 }
+    $section = [regex]::Match($Stage, '^Section\s+(\d+)(A)?$')
+    if (-not $section.Success) { return 0 }
+    $order = [int]$section.Groups[1].Value * 10
+    if ($section.Groups[2].Value -eq 'A') { $order++ }
+    return $order
+}
+
+function Set-LotWorkflowState {
+    param($Store, [string]$Lot, [string]$Status, [string]$Stage, [int]$Order)
+    if ([string]::IsNullOrWhiteSpace($Lot)) { return }
+    $record = @($Store.lots | Where-Object { $_.id -eq $Lot } | Select-Object -First 1)
+    if ($record.Count -eq 0 -or $Order -lt (Get-LotStageOrder ([string]$record[0].stage))) { return }
+    $record[0].status = $Status
+    $record[0].stage = $Stage
+    $record[0] | Add-Member -NotePropertyName updatedAt -NotePropertyValue (Get-Date).ToString('o') -Force
+}
+
 function Test-WorkItemExists {
     param($Store, [string]$AreaId, [string]$Action, [string]$Lot)
     foreach ($item in @($Store.workItems)) {
@@ -230,6 +255,9 @@ function Serve-StaticFile {
 if (-not (Test-Path -LiteralPath $DataDirectory)) {
     New-Item -ItemType Directory -Path $DataDirectory | Out-Null
 }
+if (-not (Test-Path -LiteralPath $documentDirectory)) {
+    New-Item -ItemType Directory -Path $documentDirectory | Out-Null
+}
 if (-not (Test-Path -LiteralPath $dataFile)) {
     Copy-Item -LiteralPath $seedFile -Destination $dataFile
 }
@@ -254,6 +282,10 @@ try {
         $context.Response.Headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
         try {
+            if ($method -eq 'POST' -and $request.ContentLength64 -gt $maximumRequestBytes) {
+                Write-JsonResponse $context 413 @{ error = 'Request exceeds the 8 MiB demo limit.' }
+                continue
+            }
             if ($path -eq '/api/session' -and $method -eq 'GET') {
                 if ($null -eq $user) { Write-JsonResponse $context 401 @{ error = 'Sign in required' } }
                 else { Write-JsonResponse $context 200 @{ user = $user } }
@@ -326,6 +358,32 @@ try {
             if ($path -like '/api/*') {
                 if ($null -eq $user) { Write-JsonResponse $context 401 @{ error = 'Sign in required' }; continue }
                 if ($user.role -eq 'public') { Write-JsonResponse $context 403 @{ error = 'Public claimant access is limited to the status lookup.' }; continue }
+                if ($path -match '^/api/documents/(DOC-[A-F0-9]{32})/download$' -and $method -eq 'GET') {
+                    if (@('acquisition-officer', 'lands-division', 'legal') -notcontains $user.role) {
+                        Write-JsonResponse $context 403 @{ error = 'This role cannot download claimant evidence.' }; continue
+                    }
+                    $documentId = $Matches[1]
+                    $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $document = @($store.documentRecords | Where-Object { $_.id -eq $documentId -and $_.metadataOnly -eq $false } | Select-Object -First 1)
+                    if ($document.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Uploaded document not found.' }; continue }
+                    $extension = [System.IO.Path]::GetExtension([string]$document[0].fileName).ToLowerInvariant()
+                    if (@('.pdf', '.png', '.jpg', '.jpeg', '.txt') -notcontains $extension) {
+                        Write-JsonResponse $context 404 @{ error = 'Uploaded document not found.' }; continue
+                    }
+                    $storedDocument = Join-Path $documentDirectory ($documentId + $extension)
+                    if (-not (Test-Path -LiteralPath $storedDocument -PathType Leaf)) {
+                        Write-JsonResponse $context 404 @{ error = 'Uploaded document content is unavailable.' }; continue
+                    }
+                    $bytes = [System.IO.File]::ReadAllBytes($storedDocument)
+                    $safeName = [Uri]::EscapeDataString([System.IO.Path]::GetFileName([string]$document[0].fileName))
+                    $context.Response.StatusCode = 200
+                    $context.Response.ContentType = [string]$document[0].contentType
+                    $context.Response.Headers.Add('Content-Disposition', "attachment; filename*=UTF-8''$safeName")
+                    $context.Response.ContentLength64 = $bytes.Length
+                    $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                    $context.Response.Close()
+                    continue
+                }
                 if ($path -eq '/api/app-data' -and $method -eq 'GET') {
                     $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
                     Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = (Get-RedactedStore $store) }
@@ -367,6 +425,58 @@ try {
                     if (@($area[0].roles) -notcontains $user.role) { Write-JsonResponse $context 403 @{ error = 'This role cannot act on the selected workflow area.' }; continue }
                     $validActions = @('record', 'validate', 'submit', 'approve', 'schedule', 'award', 'appeal', 'resolve', 'deposit', 'pay', 'take-possession', 'vest', 'divest', 'swap', 'retain', 'release', 'report', 'simulate', 'close')
                     if ($validActions -notcontains $action) { Write-JsonResponse $context 400 @{ error = 'Choose a supported workflow action.' }; continue }
+                    $attachment = Get-FieldValue $body 'attachment'
+                    if ($null -ne $attachment -and $areaId -ne 'LAM-025') {
+                        Write-JsonResponse $context 400 @{ error = 'File attachments are supported only in the documents and evidence work area.' }; continue
+                    }
+                    $uploadedName = ''
+                    $uploadedExtension = ''
+                    $uploadedContentType = ''
+                    $uploadedBytes = $null
+                    if ($null -ne $attachment) {
+                        $uploadedName = [System.IO.Path]::GetFileName([string](Get-FieldValue $attachment 'fileName'))
+                        $uploadedExtension = [System.IO.Path]::GetExtension($uploadedName).ToLowerInvariant()
+                        $contentTypes = @{
+                            '.pdf' = 'application/pdf'
+                            '.png' = 'image/png'
+                            '.jpg' = 'image/jpeg'
+                            '.jpeg' = 'image/jpeg'
+                            '.txt' = 'text/plain'
+                        }
+                        if ([string]::IsNullOrWhiteSpace($uploadedName) -or -not $contentTypes.ContainsKey($uploadedExtension)) {
+                            Write-JsonResponse $context 400 @{ error = 'Upload a PDF, PNG, JPEG or UTF-8 text document.' }; continue
+                        }
+                        $uploadedContentType = $contentTypes[$uploadedExtension]
+                        $providedContentType = [string](Get-FieldValue $attachment 'contentType')
+                        if (-not [string]::IsNullOrWhiteSpace($providedContentType) -and $providedContentType -ne $uploadedContentType) {
+                            Write-JsonResponse $context 400 @{ error = 'The document type does not match its file extension.' }; continue
+                        }
+                        $encodedBytes = [string](Get-FieldValue $attachment 'data')
+                        if ([string]::IsNullOrWhiteSpace($encodedBytes) -or $encodedBytes.Length -gt [math]::Ceiling($maximumDocumentBytes / 3) * 4) {
+                            Write-JsonResponse $context 413 @{ error = 'Document must be non-empty and no larger than 5 MiB.' }; continue
+                        }
+                        try { $uploadedBytes = [Convert]::FromBase64String($encodedBytes) } catch {
+                            Write-JsonResponse $context 400 @{ error = 'Document data is not valid base64.' }; continue
+                        }
+                        if ($uploadedBytes.Length -eq 0 -or $uploadedBytes.Length -gt $maximumDocumentBytes) {
+                            Write-JsonResponse $context 413 @{ error = 'Document must be non-empty and no larger than 5 MiB.' }; continue
+                        }
+                        $signatureValid = switch ($uploadedExtension) {
+                            '.pdf' { $uploadedBytes.Length -ge 5 -and [System.Text.Encoding]::ASCII.GetString($uploadedBytes, 0, 5) -eq '%PDF-' }
+                            '.png' { $uploadedBytes.Length -ge 8 -and $uploadedBytes[0] -eq 137 -and $uploadedBytes[1] -eq 80 -and $uploadedBytes[2] -eq 78 -and $uploadedBytes[3] -eq 71 -and $uploadedBytes[4] -eq 13 -and $uploadedBytes[5] -eq 10 -and $uploadedBytes[6] -eq 26 -and $uploadedBytes[7] -eq 10 }
+                            { $_ -in '.jpg', '.jpeg' } { $uploadedBytes.Length -ge 3 -and $uploadedBytes[0] -eq 255 -and $uploadedBytes[1] -eq 216 -and $uploadedBytes[2] -eq 255 }
+                            '.txt' {
+                                try {
+                                    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+                                    $null = $strictUtf8.GetString($uploadedBytes)
+                                    $true
+                                } catch { $false }
+                            }
+                        }
+                        if (-not $signatureValid) {
+                            Write-JsonResponse $context 400 @{ error = 'File contents do not match the selected document type.' }; continue
+                        }
+                    }
                     $fields = [ordered]@{}
                     foreach ($fieldName in @($area[0].fields)) {
                         $value = Get-FieldValue $body.fields ([string]$fieldName)
@@ -374,6 +484,17 @@ try {
                     }
                     $lot = [string]$fields['lot']
                     $reference = [string]$fields['reference']
+                    if ($null -ne $attachment) {
+                        $claimantReference = [string]$fields['claimantReference']
+                        $linkedClaimant = @($store.claimants | Where-Object { $_.id -eq $claimantReference } | Select-Object -First 1)
+                        if ($linkedClaimant.Count -eq 0) {
+                            Write-JsonResponse $context 404 @{ error = 'Uploaded evidence must reference a registered claimant.' }; continue
+                        }
+                        if ($linkedClaimant[0].lot -ne $lot) {
+                            Write-JsonResponse $context 409 @{ error = 'The claimant and document must reference the same lot.' }; continue
+                        }
+                        $fields['claimantName'] = [string]$linkedClaimant[0].name
+                    }
                     if ($areaId -ne 'LAM-004' -and -not [string]::IsNullOrWhiteSpace($lot) -and @($store.lots | Where-Object { $_.id -eq $lot }).Count -eq 0) {
                         Write-JsonResponse $context 404 @{ error = 'The lot reference is not present in this project.' }; continue
                     }
@@ -383,6 +504,24 @@ try {
                         }
                         if (($store.project.westernProvince -or $fields['dsDivision'] -eq 'Western Province') -and $fields['dsConsent'] -ne 'Granted') {
                             Write-JsonResponse $context 409 @{ error = 'Western Province Divisional Secretary consent is required before approval.' }; continue
+                        }
+                    }
+                    if ($action -eq 'approve' -and $areaId -eq 'LAM-006') {
+                        $selectedRoute = [string]$fields['route']
+                        if (@('normal', 'expedited') -notcontains $selectedRoute) {
+                            Write-JsonResponse $context 400 @{ error = 'Choose either the normal or expedited acquisition route.' }; continue
+                        }
+                        if ($selectedRoute -ne $store.project.route) {
+                            $urgentStage = @($store.stages | Where-Object { $_.id -eq 's38a' } | Select-Object -First 1)
+                            $vestingStage = @($store.stages | Where-Object { $_.id -eq 's38' } | Select-Object -First 1)
+                            $expeditedPossession = @($store.possessionRecords | Where-Object { $_.route -eq 'expedited' })
+                            $normalPossession = @($store.possessionRecords | Where-Object { $_.route -eq 'normal' })
+                            if ($selectedRoute -eq 'normal' -and (($urgentStage.Count -gt 0 -and $urgentStage[0].status -in @('in_progress', 'complete')) -or $expeditedPossession.Count -gt 0)) {
+                                Write-JsonResponse $context 409 @{ error = 'The route cannot change after Section 38A authority or expedited possession has started.' }; continue
+                            }
+                            if ($selectedRoute -eq 'expedited' -and (($vestingStage.Count -gt 0 -and $vestingStage[0].status -in @('in_progress', 'complete')) -or $normalPossession.Count -gt 0)) {
+                                Write-JsonResponse $context 409 @{ error = 'The route cannot change after normal-route vesting or possession has started.' }; continue
+                            }
                         }
                     }
                     if ($action -eq 'validate' -and $areaId -eq 'LAM-002') {
@@ -494,6 +633,7 @@ try {
                             Write-JsonResponse $context 400 @{ error = 'A positive award amount is required.' }; continue
                         }
                     }
+                    if ($action -eq 'approve' -and $areaId -eq 'LAM-006') { $store.project.route = [string]$fields['route'] }
                     $status = Get-WorkItemStatus $action
                     $summary = [string]$fields['summary']
                     if ([string]::IsNullOrWhiteSpace($summary)) { $summary = [string]$fields['reference'] }
@@ -510,6 +650,22 @@ try {
                         fields = $fields
                         actor = $user.roleLabel
                         createdAt = (Get-Date).ToString('o')
+                    }
+                    $attachmentRecord = $null
+                    if ($null -ne $attachment) {
+                        $attachmentId = 'DOC-' + [Guid]::NewGuid().ToString('N').ToUpperInvariant()
+                        $storedDocument = Join-Path $documentDirectory ($attachmentId + $uploadedExtension)
+                        [System.IO.File]::WriteAllBytes($storedDocument, $uploadedBytes)
+                        $attachmentRecord = @{
+                            id = $attachmentId; claimantReference = [string]$fields['claimantReference']
+                            claimant = [string]$fields['claimantName']; lot = $lot
+                            language = [string]$fields['language']; documentType = [string]$fields['documentType']
+                            documentReference = [string]$fields['documentReference']; deliveryDate = [string]$fields['deliveryDate']
+                            fileName = $uploadedName; contentType = $uploadedContentType; sizeBytes = $uploadedBytes.Length
+                            metadataOnly = $false; status = 'Uploaded locally'; actor = $user.roleLabel
+                            createdAt = (Get-Date).ToString('o')
+                        }
+                        $workItem.attachmentId = $attachmentId
                     }
                     if ($fields.Contains('interestLkr')) {
                         $workItem.interestLkr = [decimal]$fields['interestLkr']
@@ -629,11 +785,15 @@ try {
                             }
                         }
                         'LAM-025' {
-                            Add-StoreRecord $store 'documentRecords' @{
-                                id = $workItem.id; claimantReference = [string]$fields['claimantReference']; claimant = [string]$fields['claimantName']
-                                lot = $lot; language = [string]$fields['language']; documentType = [string]$fields['documentType']
-                                documentReference = [string]$fields['documentReference']; deliveryDate = [string]$fields['deliveryDate']
-                                metadataOnly = $true; status = 'Registered'
+                            if ($null -ne $attachmentRecord) {
+                                Add-StoreRecord $store 'documentRecords' $attachmentRecord
+                            } else {
+                                Add-StoreRecord $store 'documentRecords' @{
+                                    id = $workItem.id; claimantReference = [string]$fields['claimantReference']; claimant = [string]$fields['claimantName']
+                                    lot = $lot; language = [string]$fields['language']; documentType = [string]$fields['documentType']
+                                    documentReference = [string]$fields['documentReference']; deliveryDate = [string]$fields['deliveryDate']
+                                    metadataOnly = $true; status = 'Registered'
+                                }
                             }
                         }
                         'LAM-026' {
@@ -650,6 +810,50 @@ try {
                             }
                         }
                     }
+                    $lotState = $null
+                    switch ($areaId) {
+                        'LAM-005' { $lotState = @{ status = 'Investigation recorded'; stage = 'Section 3'; order = 30 } }
+                        'LAM-006' { if ($action -eq 'approve') { $lotState = @{ status = 'Intention route approved'; stage = 'Section 4'; order = 40 } } }
+                        'LAM-007' { $lotState = @{ status = 'Preliminary plan recorded'; stage = 'Section 5'; order = 50 } }
+                        'LAM-008' { $lotState = @{ status = 'Publication recorded'; stage = 'Section 7'; order = 70 } }
+                        'LAM-009' {
+                            $claimStatus = if ($fields['lateClaim'] -eq 'Yes') { 'Late claim received' } else { 'Claim registered' }
+                            $lotState = @{ status = $claimStatus; stage = 'Section 7'; order = 70 }
+                        }
+                        'LAM-010' { if ($action -eq 'schedule') { $lotState = @{ status = 'Inquiry scheduled'; stage = 'Section 9'; order = 90 } } }
+                        'LAM-011' { $lotState = @{ status = 'Inquiry recorded'; stage = 'Section 9'; order = 90 } }
+                        'LAM-012' { $lotState = @{ status = 'Legal notice recorded'; stage = 'Section 10'; order = 100 } }
+                        'LAM-013' {
+                            if ($action -eq 'approve') { $lotState = @{ status = 'Valuation approved'; stage = 'Section 17'; order = 170 } }
+                            else { $lotState = @{ status = 'Valuation requested'; stage = 'Valuation'; order = 160 } }
+                        }
+                        'LAM-014' { if ($action -eq 'award') { $lotState = @{ status = 'Award approved'; stage = 'Section 17'; order = 170 } } }
+                        'LAM-015' {
+                            if ($action -eq 'appeal') { $lotState = @{ status = 'Appeal in progress'; stage = 'Section 40'; order = 400 } }
+                            elseif ($action -eq 'resolve') { $lotState = @{ status = 'Appeal resolved'; stage = 'Section 40'; order = 400 } }
+                            elseif ($action -eq 'close') { $lotState = @{ status = 'Appeal process closed'; stage = 'Section 40'; order = 400 } }
+                        }
+                        'LAM-016' { if ($action -eq 'deposit') { $lotState = @{ status = 'Court deposit recorded'; stage = 'Section 33'; order = 330 } } }
+                        'LAM-017' {
+                            if ($action -eq 'pay') { $lotState = @{ status = 'Compensation paid'; stage = 'Section 23'; order = 230 } }
+                            elseif ($action -eq 'record') { $lotState = @{ status = 'Compensation prepared'; stage = 'Section 22'; order = 220 } }
+                        }
+                        'LAM-018' {
+                            if ($action -eq 'take-possession' -and $store.project.route -eq 'expedited') {
+                                $lotState = @{ status = 'Possession recorded'; stage = 'Section 38A'; order = 381 }
+                            } elseif ($action -eq 'take-possession') {
+                                $lotState = @{ status = 'Possession recorded'; stage = 'Possession'; order = 340 }
+                            }
+                        }
+                        'LAM-019' { if ($action -eq 'swap' -or $action -eq 'record') { $lotState = @{ status = 'Resettlement recorded'; stage = 'Section 43'; order = 430 } } }
+                        'LAM-020' { if ($action -eq 'vest') { $lotState = @{ status = 'Vested'; stage = 'Section 44'; order = 440 } } }
+                        'LAM-021' { if ($action -eq 'divest') { $lotState = @{ status = 'Divested'; stage = 'Section 39A'; order = 450 } } }
+                        'LAM-022' {
+                            if ($action -eq 'retain') { $lotState = @{ status = 'Retained'; stage = 'Retention'; order = 460 } }
+                            elseif ($action -eq 'release') { $lotState = @{ status = 'Released'; stage = 'Retention'; order = 460 } }
+                        }
+                    }
+                    if ($null -ne $lotState) { Set-LotWorkflowState $store $lot $lotState.status $lotState.stage $lotState.order }
                     $store.workItems = @($workItem) + @($store.workItems)
                     if ($action -eq 'simulate' -or ($areaId -eq 'LAM-017' -and $action -eq 'pay')) {
                         $provider = [string]$fields['integration']
@@ -661,6 +865,7 @@ try {
                         $workItem.integrationEventId = $providerEvent.id
                     }
                     Add-AuditEvent $store $user.roleLabel "$($area[0].id) $action" $reference 'workflow'
+                    if ($null -ne $attachmentRecord) { Add-AuditEvent $store $user.roleLabel "Document uploaded: $uploadedName" $attachmentRecord.id 'document' }
                     Save-Store $store
                     Write-JsonResponse $context 200 @{ data = (Get-RedactedStore $store); item = $workItem; message = "$($area[0].id) activity saved to the local demo register." }
                     continue

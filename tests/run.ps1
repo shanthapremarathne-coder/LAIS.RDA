@@ -120,6 +120,49 @@ try {
 
     $landsWorkflowSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body "{`"role`":`"lands-division`",`"password`":`"$demoPassword`"}"
+    $evidenceText = 'Fictional demo evidence; no personal information.'
+    $evidenceBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($evidenceText))
+    $evidencePayload = @{
+        areaId = 'LAM-025'
+        action = 'record'
+        fields = @{
+            claimantReference = 'CLM-0003'; claimantName = 'Submitted name is not authoritative'; lot = 'LOT-003'
+            language = 'Sinhala'; documentType = 'Test evidence'; documentReference = 'DOC-TEST-1'
+        }
+        attachment = @{ fileName = 'fictional-evidence.txt'; contentType = 'text/plain'; data = $evidenceBase64 }
+    } | ConvertTo-Json -Depth 5 -Compress
+    $evidenceUpload = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $evidencePayload
+    $uploadedEvidence = @($evidenceUpload.data.documentRecords | Where-Object { $_.id -eq $evidenceUpload.item.attachmentId } | Select-Object -First 1)
+    $evidencePath = Join-Path (Join-Path $testRoot 'documents') ($evidenceUpload.item.attachmentId + '.txt')
+    $evidenceFields = ($evidencePayload | ConvertFrom-Json).fields
+    $wrongLotFields = $evidenceFields | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+    $wrongLotFields.lot = 'LOT-002'
+    $wrongLotEvidence = @{
+        areaId = 'LAM-025'; action = 'record'; fields = $wrongLotFields
+        attachment = @{ fileName = 'fictional-evidence.txt'; contentType = 'text/plain'; data = $evidenceBase64 }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $wrongLotEvidence } 409 'Evidence upload rejects a claimant and lot mismatch'
+    Assert-True ($uploadedEvidence.Count -eq 1 -and $uploadedEvidence[0].metadataOnly -eq $false -and $uploadedEvidence[0].claimant -eq 'K. Fernando' -and (Test-Path -LiteralPath $evidencePath)) 'Authorized document work area stores a validated attachment linked to its registered claimant outside the public directory'
+    $downloadedEvidence = Invoke-WebRequest -Uri "$baseUrl/api/documents/$($evidenceUpload.item.attachmentId)/download" -Method Get -WebSession $landsWorkflowSession -UseBasicParsing
+    Assert-True ($downloadedEvidence.StatusCode -eq 200 -and $downloadedEvidence.Content -eq $evidenceText) 'Authorized document role can retrieve the exact stored attachment'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/documents/$($evidenceUpload.item.attachmentId)/download" -Method Get -WebSession $surveySession } 403 'A role outside the document authorization set cannot download evidence'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/documents/$($evidenceUpload.item.attachmentId)/download" -Method Get -WebSession $publicSession } 403 'Claimant portal sessions cannot download staff evidence'
+    $unsupportedEvidence = @{
+        areaId = 'LAM-025'; action = 'record'; fields = $evidenceFields
+        attachment = @{ fileName = 'not-allowed.exe'; contentType = 'application/octet-stream'; data = $evidenceBase64 }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $unsupportedEvidence } 400 'Document upload rejects file types outside the explicit allowlist'
+    $wrongSignatureEvidence = @{
+        areaId = 'LAM-025'; action = 'record'; fields = $evidenceFields
+        attachment = @{ fileName = 'not-a-pdf.pdf'; contentType = 'application/pdf'; data = $evidenceBase64 }
+    } | ConvertTo-Json -Depth 5 -Compress
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body $wrongSignatureEvidence } 400 'Document upload verifies file signatures instead of trusting extensions'
+    $metadataOnlyResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body (@{
+        areaId = 'LAM-025'; action = 'record'; fields = $evidenceFields
+    } | ConvertTo-Json -Depth 5 -Compress)
+    $metadataOnlyRecord = @($metadataOnlyResult.data.documentRecords | Where-Object { $_.id -eq $metadataOnlyResult.item.id } | Select-Object -First 1)
+    Assert-True ($metadataOnlyRecord.Count -eq 1 -and $metadataOnlyRecord[0].metadataOnly -eq $true -and -not $metadataOnlyResult.item.attachmentId) 'Metadata-only document records remain supported without creating a stored file'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body $evidencePayload } 403 'Only assigned document roles can upload claimant evidence'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s12/start" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{}' } 409 'Future statutory stage cannot start before the current stage is complete'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-010","action":"schedule","fields":{"lot":"LOT-003","noticeDate":"2026-12-01","hearingDate":"2026-12-10","reference":"INQ-SHORT"}}' } 409 'Inquiry scheduling rejects less than the configured demo notice period'
     $inquiryResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-010","action":"schedule","fields":{"lot":"LOT-003","noticeDate":"2026-12-01","hearingDate":"2026-12-20","reference":"INQ-VALID"}}'
@@ -137,15 +180,24 @@ try {
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","acceptance":"Disputed","voucherReference":"VCH-TEST","amount":"5200000"}}' } 409 'Payment requires claimant acceptance and a voucher reference'
     $paymentResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"K. Fernando","acceptance":"Accepted","voucherReference":"VCH-TEST","amount":"5200000"}}'
     Assert-True ($paymentResult.item.status -eq 'Paid' -and $paymentResult.data.integrationEvents[0].externalCallMade -eq $false) 'AP payment simulation persists a paid demo record without external calls'
+    $paidLot = @($paymentResult.data.lots | Where-Object { $_.id -eq 'LOT-003' })[0]
+    Assert-True ($paidLot.status -eq 'Compensation paid' -and $paidLot.stage -eq 'Section 23') 'Payment updates the lot lifecycle status and statutory stage'
     $newLotResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{"areaId":"LAM-004","action":"record","fields":{"lot":"LOT-011","plan":"Mat/BE/117","owner":"Demo owner","area":"0.22","landUse":"Garden","reference":"TR-011","summary":"Tracing intake"}}'
     Assert-True ($newLotResult.data.lots[0].id -eq 'LOT-011' -and $newLotResult.data.project.lotsTotal -eq ($seed.project.lotsTotal + 1)) 'Survey lot registration updates the persisted lot register and project count'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-009","action":"record","fields":{"claimantName":"Demo claimant","lot":"LOT-011","claimType":"Ownership","language":"Sinhala","lateClaim":"Yes"}}' } 400 'Late claims require an explanatory reason'
     $newClaimResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-009","action":"record","fields":{"claimantName":"Demo claimant","lot":"LOT-011","claimType":"Ownership","language":"Sinhala","lateClaim":"Yes","lateClaimReason":"Demo filing date explanation"}}'
     Assert-True ($newClaimResult.data.claimants[0].status -eq 'Late claim received' -and -not ($newClaimResult.data.claimants[0].PSObject.Properties.Name -contains 'nic')) 'Late claim registration persists a privacy-safe claimant profile'
+    $claimedLot = @($newClaimResult.data.lots | Where-Object { $_.id -eq 'LOT-011' })[0]
+    Assert-True ($claimedLot.status -eq 'Late claim received' -and $claimedLot.stage -eq 'Section 7') 'Claim registration advances its lot state to Section 7'
     $integrationResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-023","action":"simulate","fields":{"integration":"SLRAMS","reference":"SIM-001","status":"Validated","summary":"Local reference simulation"}}'
     Assert-True ($integrationResult.data.integrationEvents[0].externalCallMade -eq $false -and $integrationResult.data.integrationEvents[0].provider -eq 'SLRAMS') 'Integration action is persisted and explicitly makes no external call'
     $persistedData = Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $staffSession
     Assert-True ($persistedData.data.workItems.Count -ge 9 -and -not (@($persistedData.data.claimants | Where-Object { $_.nic }).Count -gt 0)) 'Work items persist across requests and staff responses omit claimant NICs'
+    $routeNormal = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-006","action":"approve","fields":{"route":"normal","reference":"ROUTE-NORMAL"}}'
+    Assert-True ($routeNormal.data.project.route -eq 'normal' -and $routeNormal.item.status -eq 'Approved') 'Authorized Section 4 route approval changes the project to the normal branch'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s38a/start" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{}' } 404 'Normal route selection hides the expedited Section 38A stage'
+    $routeExpedited = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-006","action":"approve","fields":{"route":"expedited","reference":"ROUTE-EXPEDITED"}}'
+    Assert-True ($routeExpedited.data.project.route -eq 'expedited') 'Authorized Section 4 route approval can select the expedited branch before possession begins'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-005","possessionDate":"2026-12-20","principalAmount":"1000000","interestRate":"5","compensationDueDate":"2026-12-30"}}' } 409 'Expedited early possession is blocked until Section 38A authority is complete'
     $earlyStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
     (@($earlyStore.stages | Where-Object { $_.id -eq 's38a' })[0]).status = 'complete'
@@ -174,12 +226,15 @@ try {
     [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $normalStore -Depth 20), [System.Text.Encoding]::UTF8)
     $ministrySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body "{`"role`":`"land-ministry`",`"password`":`"$demoPassword`"}"
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-006","action":"approve","fields":{"route":"expedited","reference":"ROUTE-LATE"}}' } 409 'Route change is blocked after normal-route vesting has started'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s38a/start" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{}' } 404 'Normal route does not expose the Section 38A branch'
     $possessionSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body "{`"role`":`"acquisition-officer`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-005","possessionDate":"2026-12-30"}}' } 409 'Normal-route possession requires prior payment or court deposit'
     $paidPossession = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-004","possessionDate":"2026-12-30"}}'
     Assert-True ($paidPossession.item.status -eq 'Possession recorded') 'Normal-route possession proceeds for a lot with recorded compensation payment'
+    $possessedLot = @($paidPossession.data.lots | Where-Object { $_.id -eq 'LOT-004' })[0]
+    Assert-True ($possessedLot.status -eq 'Possession recorded' -and $possessedLot.stage -eq 'Possession') 'Normal possession advances the lot lifecycle without regressing its stage'
     $courtDeposit = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-016","action":"deposit","fields":{"lot":"LOT-005","caseReference":"CASE-005","court":"Demo District Court","amount":"950000","depositDate":"2026-12-30"}}'
     Assert-True ($courtDeposit.item.status -eq 'Deposited') 'Court deposit record supports disputed compensation'
     $depositedPossession = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-005","possessionDate":"2026-12-30"}}'
@@ -192,8 +247,12 @@ try {
     Assert-True ($resolvedAppeal.item.status -eq 'Resolved') 'Legal role can resolve an identified open appeal'
     $vesting = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"areaId":"LAM-020","action":"vest","fields":{"lot":"LOT-004","vestingReference":"VEST-004","assetReference":"ASSET-004"}}'
     Assert-True ($vesting.item.status -eq 'Vested' -and $vesting.data.vestingRecords[0].lot -eq 'LOT-004') 'Section 44 vesting and fixed-asset record persist after appeal finality'
+    $vestedLot = @($vesting.data.lots | Where-Object { $_.id -eq 'LOT-004' })[0]
+    Assert-True ($vestedLot.status -eq 'Vested' -and $vestedLot.stage -eq 'Section 44') 'Vesting updates the lot-level acquisition state'
     $divestiture = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"areaId":"LAM-021","action":"divest","fields":{"lot":"LOT-004","courtReference":"COURT-004","divestingReason":"Demo correction","decisionDate":"2027-01-03"}}'
     Assert-True ($divestiture.item.status -eq 'Divested' -and $divestiture.data.divestitures[0].lot -eq 'LOT-004') 'Section 39A divesting requires and follows a vested lot'
+    $divestedLot = @($divestiture.data.lots | Where-Object { $_.id -eq 'LOT-004' })[0]
+    Assert-True ($divestedLot.status -eq 'Divested' -and $divestedLot.stage -eq 'Section 39A') 'Divesting updates the lot-level state after Section 44 vesting'
     $normalResult = Invoke-RestMethod -Uri "$baseUrl/api/workflow/s38/complete" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"note":"Normal route vesting reference test-002"}'
     $normalVesting = @($normalResult.data.stages | Where-Object { $_.id -eq 's38' })[0]
     Assert-True ($normalVesting.status -eq 'complete') 'Normal route allows the Section 38 vesting step without Section 38A'

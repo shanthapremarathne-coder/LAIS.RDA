@@ -189,13 +189,14 @@ function renderLookup(claimantStatus = null) {
 function renderShell() {
   if (!sessionUser || !appData) return renderLogin();
   const current = navItems.find(([id]) => id === activeNav);
+  const openObjectionCount = appData.objections.filter((item) => !/resolved|closed|complete/i.test(item.status)).length;
   app.innerHTML = `
     <div class="app-shell">
       <aside class="sidebar" id="sidebar">
         <a class="sidebar-brand" href="#overview"><div class="brand-mark">L</div><div><strong>LAIS.RDA</strong><span>Acquisition workspace</span></div></a>
         <div class="nav-label">Workspace</div>
         <nav class="nav-list" aria-label="Main navigation">
-          ${navItems.map(([id, label, icon], index) => `<button class="nav-item ${id === activeNav ? "active" : ""}" data-nav="${id}"${id === "objections" ? ' aria-label="Objections and inquiry"' : ""}><span class="nav-icon">${icon}</span>${label}${id === "objections" ? '<span class="nav-count">3</span>' : ""}</button>${index === 0 || index === 1 || index === 5 || index === 7 ? "" : ""}`).join("")}
+          ${navItems.map(([id, label, icon]) => `<button class="nav-item ${id === activeNav ? "active" : ""}" data-nav="${id}"${id === "objections" ? ' aria-label="Objections and inquiry"' : ""}><span class="nav-icon">${icon}</span>${label}${id === "objections" && openObjectionCount ? `<span class="nav-count">${openObjectionCount}</span>` : ""}</button>`).join("")}
         </nav>
         <div class="sidebar-bottom">
           <div class="project-switch"><small>ACTIVE PROJECT</small><strong>${escapeHtml(appData.project.id)} · Matara</strong></div>
@@ -247,7 +248,9 @@ function pill(status, extra = "") {
   return `<span class="status-pill ${statusClass(status)} ${extra}">${escapeHtml(status)}</span>`;
 }
 function project() { return appData.project; }
-function completedStages() { return appData.stages.filter((stage) => stage.status === "complete").length; }
+function completedStages() {
+  return appData.stages.filter((stage) => stage.status === "complete" && (stage.branch !== "expedited" || project().route === "expedited")).length;
+}
 function overallProgress() {
   const applicable = appData.stages.filter((stage) => (stage.branch !== "expedited" || project().route === "expedited") && stage.status !== "not_configured");
   return Math.round(completedStages() / applicable.length * 100);
@@ -275,22 +278,36 @@ function renderPage() {
 
 function overviewPage() {
   const p = project();
-  const stages = appData.stages.filter((stage) => stage.status === "complete").slice(-4).reverse();
-  const chart = [31, 38, 46, 52, 61, 68, 75, 82].map((value, index) => `<div class="chart-column"><div class="chart-bar ${index === 7 ? "current" : ""}" style="height:${value}%"></div><small>${["May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][index]}</small></div>`).join("");
+  const stages = appData.stages.filter((stage) => stage.status === "complete" && (stage.branch !== "expedited" || p.route === "expedited")).slice(-4).reverse();
+  const initiationDate = appData.stages.find((stage) => stage.id === "initiation")?.date;
+  const pendingReminders = appData.notifications.filter((item) => /pending|overdue/i.test(item.status)).length;
+  const openLotIssues = (appData.issueRecords || []).filter((item) => item.status === "Open").length;
+  const attentionItems = pendingReminders + openLotIssues;
+  const attentionDetails = [
+    pendingReminders ? `${pendingReminders} pending reminder${pendingReminders === 1 ? "" : "s"}` : "",
+    openLotIssues ? `${openLotIssues} open lot issue${openLotIssues === 1 ? "" : "s"}` : ""
+  ].filter(Boolean).join(" · ");
+  const riskProfile = ["Low", "Medium", "High"].map((risk) => ({
+    risk,
+    count: appData.lots.filter((lot) => lot.risk === risk).length,
+    color: risk === "High" ? "#d46d5c" : risk === "Medium" ? "#d8aa4d" : "#4f9b72"
+  }));
+  const maxRiskCount = Math.max(1, ...riskProfile.map((item) => item.count));
+  const chart = riskProfile.map((item) => `<div class="chart-column"><div class="chart-bar" style="height:${Math.max(4, item.count / maxRiskCount * 100)}%;background:${item.color}"></div><small>${escapeHtml(item.risk)} · ${item.count}</small></div>`).join("");
   return `
     ${pageHead("Good morning, " + escapeHtml(sessionUser.name.split(" ")[0]), "Your acquisition portfolio at a glance.", `${button("＋ New acquisition", "new-acquisition", "primary")}`)}
-    <div class="alert-banner"><span class="alert-symbol">◷</span><div><strong>3 items need attention</strong> · 2 objections are approaching hearing dates; 1 compensation voucher is awaiting accounts review.</div><button class="btn btn-outline" style="margin-left:auto;padding:7px 9px" data-nav="objections">Review items →</button></div>
+    <div class="alert-banner"><span class="alert-symbol">◷</span><div><strong>${attentionItems ? `${attentionItems} items need attention` : "No pending items need attention"}</strong>${attentionDetails ? ` · ${escapeHtml(attentionDetails)}` : ""}</div><button class="btn btn-outline" style="margin-left:auto;padding:7px 9px" data-nav="${openLotIssues ? "lots" : "reports"}">Review items →</button></div>
     <div class="stats-grid">
       ${statCard("Total acquisition area", `${p.areaHa} ha`, "Across " + p.lotsTotal + " project lots", "⌖")}
-      ${statCard("Lots acquired", `${p.lotsAcquired} / ${p.lotsTotal}`, `${Math.round(p.lotsAcquired / p.lotsTotal * 100)}% of project lots`, "▧")}
+      ${statCard("Seeded acquired total", `${p.lotsAcquired} / ${p.lotsTotal}`, "Fictional project baseline from seed data", "▧")}
       ${statCard("Claims in progress", appData.claimants.length, "Across active claimant records", "♙")}
       ${statCard("Project allocation", money(p.budgetLkr), "Approved project budget", "◈")}
     </div>
     <div class="dashboard-grid">
       <section class="card">
         <div class="card-heading"><h2>Acquisition progress</h2><span>${escapeHtml(p.id)} · ${escapeHtml(p.district)} District</span></div>
-        <div class="progress-wrap"><div class="progress-copy"><strong>${overallProgress()}%</strong><span>${completedStages()} of ${appData.stages.filter((stage) => (stage.branch !== "expedited" || p.route === "expedited") && stage.status !== "not_configured").length} configured statutory milestones completed</span></div><div class="progress-track"><div class="progress-fill" style="width:${overallProgress()}%"></div></div><div class="progress-legend"><span>Initiated Aug 2025</span><span>Target Dec 2027</span></div></div>
-        <div class="chart">${chart}</div><div class="chart-caption"><span>Lots reaching acquisition milestones</span><strong>72 of 128</strong></div>
+        <div class="progress-wrap"><div class="progress-copy"><strong>${overallProgress()}%</strong><span>${completedStages()} of ${appData.stages.filter((stage) => (stage.branch !== "expedited" || p.route === "expedited") && stage.status !== "not_configured").length} configured statutory milestones completed</span></div><div class="progress-track"><div class="progress-fill" style="width:${overallProgress()}%"></div></div><div class="progress-legend"><span>Initiated ${escapeHtml(dateLabel(initiationDate))}</span><span>${p.targetDate ? `Target ${escapeHtml(dateLabel(p.targetDate))}` : "Target date not configured"}</span></div></div>
+        <div class="card-heading"><h2>Lot risk profile</h2><span>Saved lot records only</span></div><div class="chart">${chart}</div><div class="chart-caption"><span>Risk classification across registered demo lots</span><strong>${appData.lots.length} lots tracked</strong></div>
       </section>
       <section class="card">
         <div class="card-heading"><h2>Current project</h2><span class="route-label">${p.route === "expedited" ? "SECTION 38A ROUTE" : "NORMAL ROUTE"}</span></div>
@@ -336,7 +353,7 @@ function lotTable(lots) {
 function acquisitionsPage() {
   const p = project();
   return `${pageHead("Acquisitions", "Projects, schemes, road references and parcel progress.", button("＋ New acquisition", "new-acquisition", "primary"))}
-    <div class="stats-grid">${statCard("Active projects", "12", "Across 6 districts", "▤")}${statCard("Project lots", p.lotsTotal, "In selected project", "⌖")}${statCard("Completed", p.lotsAcquired, "Lots vested or acquired", "✓")}${statCard("Expedited route", "2", "Section 38A enabled", "◷")}</div>
+    <div class="stats-grid">${statCard("Active projects", "1", "Selected local demo project", "▤")}${statCard("Registered lot records", `${appData.lots.length} / ${p.lotsTotal}`, "Current demo register / project total", "⌖")}${statCard("Seeded acquired total", p.lotsAcquired, "Project baseline from fictional seed data", "✓")}${statCard("Expedited route", p.route === "expedited" ? "1" : "0", "Selected project route", "◷")}</div>
     <div class="toolbar"><div class="toolbar-group"><select class="filter-select"><option>All projects</option><option>Active</option><option>Closed</option></select><select class="filter-select"><option>All routes</option><option>Normal</option><option>Expedited · 38A</option></select></div>${button("Export list", "export", "outline")}</div>
     <section class="card"><div class="card-heading"><h2>Project register</h2><span>Showing selected demonstration project</span></div>
     <div class="table-wrap"><table class="table"><thead><tr><th>Project / reference</th><th>Agency</th><th>District</th><th>Lots</th><th>Route</th><th>Current stage</th><th>Progress</th></tr></thead><tbody><tr><td><a href="#workflow" class="text-link">${escapeHtml(p.name)}</a><div class="muted small">${escapeHtml(p.id)} · SLRAMS ${escapeHtml(p.slramsId)}</div></td><td>${escapeHtml(p.agency)}</td><td>${escapeHtml(p.district)}</td><td>${p.lotsAcquired}/${p.lotsTotal}</td><td><span class="route-label">${p.route === "expedited" ? "38A EXPEDITED" : "NORMAL"}</span></td><td>${escapeHtml(p.phase)}</td><td>${overallProgress()}%</td></tr></tbody></table></div></section>
@@ -368,7 +385,7 @@ const workflowFieldLabels = {
   claimType: "Claim type", nominee: "Nominee / authorization",
   chainageStart: "Chainage start", chainageEnd: "Chainage end", dsDivision: "DS division",
   authorityOne: "First authority decision", authorityTwo: "Second authority decision", dsConsent: "DS consent",
-  lot: "Lot reference", plan: "Survey plan", damageType: "Damage / impact type", evidence: "Evidence metadata (no file upload)",
+  lot: "Lot reference", plan: "Survey plan", damageType: "Damage / impact type",   evidence: "Evidence notes",
   noticeDate: "Notice date", route: "Acquisition route", gazetteReference: "Gazette reference", publicationDate: "Publication date",
   language: "Preferred / publication language", publicationChannel: "Publication channel", date: "Date",
   documentReference: "Document reference", claimantName: "Claimant name", claimType: "Claim type", nominee: "Nominee / authorization",
@@ -391,7 +408,7 @@ const workflowFieldLabels = {
   priority: "Priority", owner: "Responsible role", lateClaim: "Late claim?"
 };
 const workflowActionChoices = {
-  "LAM-002": ["record", "validate"], "LAM-003": ["record", "approve"], "LAM-010": ["record", "schedule"],
+  "LAM-002": ["record", "validate"], "LAM-003": ["record", "approve"], "LAM-006": ["record", "approve"], "LAM-010": ["record", "schedule"],
   "LAM-013": ["record", "approve"], "LAM-014": ["record", "award"], "LAM-015": ["appeal", "resolve", "close"],
   "LAM-016": ["record", "deposit"], "LAM-017": ["record", "pay", "simulate"], "LAM-018": ["record", "take-possession"],
   "LAM-019": ["record", "swap"], "LAM-020": ["record", "vest"], "LAM-021": ["record", "divest"],
@@ -409,7 +426,8 @@ const workflowFieldOptions = {
 function workflowField(field, preset = {}) {
   const label = workflowFieldLabels[field] || field;
   if (workflowFieldOptions[field]) {
-    return `<label class="label" for="work-${field}">${escapeHtml(label)}</label><select class="select" id="work-${field}" name="${escapeHtml(field)}">${workflowFieldOptions[field].map((value) => `<option value="${escapeHtml(value)}" ${preset[field] === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select>`;
+    const selectedValue = preset[field] ?? (field === "route" ? project().route : "");
+    return `<label class="label" for="work-${field}">${escapeHtml(label)}</label><select class="select" id="work-${field}" name="${escapeHtml(field)}">${workflowFieldOptions[field].map((value) => `<option value="${escapeHtml(value)}" ${selectedValue === value ? "selected" : ""}>${escapeHtml(value)}</option>`).join("")}</select>`;
   }
   if (field === "lot" || field === "sourceLot" || field === "destinationLot") {
     return `<label class="label" for="work-${field}">${escapeHtml(label)}</label><input class="input" id="work-${field}" name="${escapeHtml(field)}" value="${escapeHtml(preset[field] || "")}" placeholder="e.g. LOT-001">`;
@@ -425,14 +443,33 @@ function openWorkArea(areaId, preset = {}) {
   const actions = workflowActionChoices[area.id] || ["record", "submit", "complete"];
   const fields = area.fields.map((field) => workflowField(field, preset)).join("");
   const records = appData.workItems.filter((item) => item.areaId === area.id).slice(0, 4);
-  openModal(`Record · ${area.id}`, `<p class="muted small">${escapeHtml(area.title)}. ${escapeHtml(area.description)}</p><label class="label" for="work-action">Action</label><select class="select" id="work-action" name="action">${actions.map((action) => `<option value="${escapeHtml(action)}" ${preset.action === action ? "selected" : ""}>${escapeHtml(action.replace(/-/g, " "))}</option>`).join("")}</select>${fields}<div class="notice-box" style="margin-top:13px">Metadata only: no real files are uploaded and all external system results are simulated locally. The minimum inquiry notice is a configurable 14-day demo policy, not a statutory rule.</div>${records.length ? `<h3 class="section-title" style="margin-top:16px">Recent records</h3>${records.map((item) => `<div class="document-row"><span>${escapeHtml(item.action)} · ${escapeHtml(item.summary)}</span>${pill(item.status)}</div>`).join("")}` : ""}`, (values) => saveWorkItem(area.id, values), "Save demo record");
+  const documentRecords = area.id === "LAM-025" ? appData.documentRecords : [];
+  const attachmentField = area.id === "LAM-025" ? `<label class="label" for="work-attachment">Attach a document (optional · PDF, PNG, JPEG or UTF-8 text · 5 MiB maximum)</label><input class="input" id="work-attachment" name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt">` : "";
+  const savedDocuments = documentRecords.slice(0, 4).map((item) => `<div class="document-row"><span>${escapeHtml(item.documentType)} · ${escapeHtml(item.fileName || item.documentReference)} · ${escapeHtml(item.language)}</span>${item.metadataOnly ? pill("Metadata only") : `<button class="btn btn-outline" type="button" data-document-download="${escapeHtml(item.id)}">Download</button>`}</div>`).join("");
+  const message = area.id === "LAM-025"
+    ? "Optional attachments are stored in the local demo data directory and are available only to authorized document roles. Use fictional, non-sensitive files."
+    : "Records persist locally and external system results are simulated. The minimum inquiry notice is a configurable 14-day demo policy, not a statutory rule.";
+  openModal(`Record · ${area.id}`, `<p class="muted small">${escapeHtml(area.title)}. ${escapeHtml(area.description)}</p><label class="label" for="work-action">Action</label><select class="select" id="work-action" name="action">${actions.map((action) => `<option value="${escapeHtml(action)}" ${preset.action === action ? "selected" : ""}>${escapeHtml(action.replace(/-/g, " "))}</option>`).join("")}</select>${fields}${attachmentField}<div class="notice-box" style="margin-top:13px">${message}</div>${savedDocuments ? `<h3 class="section-title" style="margin-top:16px">Saved documents</h3>${savedDocuments}` : ""}${records.length ? `<h3 class="section-title" style="margin-top:16px">Recent records</h3>${records.map((item) => `<div class="document-row"><span>${escapeHtml(item.action)} · ${escapeHtml(item.summary)}</span>${pill(item.status)}</div>`).join("")}` : ""}`, (values) => saveWorkItem(area.id, values), "Save demo record");
 }
 
 async function saveWorkItem(areaId, values) {
   const action = String(values.action || "record");
+  const file = values.attachment instanceof File && values.attachment.size > 0 ? values.attachment : null;
   delete values.action;
+  delete values.attachment;
   try {
-    const response = await request("/api/work-items", { method: "POST", body: JSON.stringify({ areaId, action, fields: values }) });
+    if (file && file.size > 5 * 1024 * 1024) throw new Error("Choose a file no larger than 5 MiB.");
+    let attachment;
+    if (file) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("The selected document could not be read."));
+        reader.readAsDataURL(file);
+      });
+      attachment = { fileName: file.name, contentType: file.type, data: dataUrl.split(",")[1] };
+    }
+    const response = await request("/api/work-items", { method: "POST", body: JSON.stringify({ areaId, action, fields: values, attachment }) });
     appData = response.data;
     showToast(response.message);
     renderShell();
@@ -482,9 +519,12 @@ function activityMarkup(event) {
 }
 
 function lotsPage() {
+  const registeredPlans = new Set(appData.lots.map((lot) => lot.plan).filter(Boolean)).size;
+  const openIssues = (appData.issueRecords || []).filter((issue) => issue.status === "Open").length;
+  const coverage = project().lotsTotal > 0 ? Math.min(100, Math.round(appData.lots.length / project().lotsTotal * 100)) : 0;
   return `${pageHead("Lots & tracing", "Survey references, claimant interests and parcel-level acquisition state.", button("＋ Add lot", "add-lot", "primary"))}
     <div class="toolbar"><div class="toolbar-group"><input class="input" id="lot-filter" style="width:220px;height:33px;font-size:9px" placeholder="Filter by lot, owner or plan…"><select class="filter-select" id="lot-status-filter"><option value="">All statuses</option>${[...new Set(appData.lots.map((lot) => lot.status))].map((status) => `<option>${escapeHtml(status)}</option>`).join("")}</select><select class="filter-select" id="lot-risk-filter"><option value="">All risk levels</option><option>Low</option><option>Medium</option><option>High</option></select></div><span class="muted small">${appData.lots.length} demonstration lots</span></div>
-    <div class="two-column"><section class="card map-card"><div class="card-heading"><h2>Spatial overview</h2><span>Tap a marker to open lot detail</span></div>${lotMap()}</section><section class="card"><div class="card-heading"><h2>Tracing summary</h2></div><div class="progress-wrap"><div class="progress-copy"><strong>82%</strong><span>Advanced tracing reviewed</span></div><div class="progress-track"><div class="progress-fill" style="width:82%"></div></div><div class="detail-grid"><div class="detail-item"><small>Plans received</small><strong>18 / 22</strong></div><div class="detail-item"><small>Lots surveyed</small><strong>105 / 128</strong></div></div></div><div class="notice-box" style="margin:0 16px 16px">Map is a schematic UI preview, not cadastral geometry or a legal survey plan.</div></section></div>
+    <div class="two-column"><section class="card map-card"><div class="card-heading"><h2>Spatial overview</h2><span>Tap a marker to open lot detail</span></div>${lotMap()}</section><section class="card"><div class="card-heading"><h2>Lot register coverage</h2></div><div class="progress-wrap"><div class="progress-copy"><strong>${coverage}%</strong><span>${appData.lots.length} lot records represented of ${project().lotsTotal} project lots</span></div><div class="progress-track"><div class="progress-fill" style="width:${coverage}%"></div></div><div class="detail-grid"><div class="detail-item"><small>Survey plan references</small><strong>${registeredPlans}</strong></div><div class="detail-item"><small>Open lot issues</small><strong>${openIssues}</strong></div></div></div><div class="notice-box" style="margin:0 16px 16px">Map is a schematic UI preview, not cadastral geometry or a legal survey plan.</div></section></div>
     <div class="lot-grid" id="lot-grid">${appData.lots.map(lotCard).join("")}</div>`;
 }
 
@@ -497,27 +537,48 @@ function claimantsPage() {
   return `${pageHead("Claimants", "Claim records, preferred language, nominees and evidence checklist.", button("＋ Register claimant", "register-claimant", "primary"))}
     <div class="toolbar"><div class="toolbar-group"><input class="input" id="claimant-filter" style="width:230px;height:33px;font-size:9px" placeholder="Search name or claim reference…"><select class="filter-select"><option>All statuses</option><option>Under inquiry</option><option>Objection review</option><option>Payment processing</option></select></div><button class="btn btn-outline" data-nav="public-lookup">Public lookup preview ↗</button></div>
     <div class="two-column"><section class="card"><div class="card-heading"><h2>Claim register</h2><span>${appData.claimants.length} seeded demo claimants</span></div><div class="table-wrap"><table class="table" id="claimant-table"><thead><tr><th>Claimant</th><th>Claim ref</th><th>Lot</th><th>Claim type</th><th>Status</th><th>Language</th><th>Updated</th></tr></thead><tbody>${appData.claimants.map((claimant) => `<tr data-claimant-row="${escapeHtml(claimant.id)}" tabindex="0" role="button" aria-label="Open claim profile for ${escapeHtml(claimant.name)}"><td><strong>${escapeHtml(claimant.name)}</strong></td><td>${escapeHtml(claimant.id)}</td><td>${escapeHtml(claimant.lot)}</td><td>${escapeHtml(claimant.claim)}</td><td>${pill(claimant.status)}</td><td>${escapeHtml(claimant.language)}</td><td>${escapeHtml(dateLabel(claimant.updated))}</td></tr>`).join("")}</tbody></table></div></section>
-    <aside><div class="card claimant-card"><div class="claimant-header"><div class="claimant-avatar">CL</div><div><div class="claimant-name">Claimant profile</div><div class="claimant-ref">Select a claim to inspect</div></div></div><div class="detail-grid"><div class="detail-item"><small>Preferred language</small><strong>Sinhala · Tamil · English</strong></div><div class="detail-item"><small>Nominee support</small><strong>Recorded per claim</strong></div></div><div class="notice-box">NIC values are excluded from staff API responses. New demo claims store no NIC; evidence is metadata only and files are not uploaded.</div></div><div class="card" style="margin-top:13px"><div class="card-heading"><h2>Privacy by design</h2></div><div class="card-pad muted small">The authenticated public view returns only the verified claimant's name, claim reference, lot, status, preferred language and update date—not contact, bank, identity-document or compensation details.</div></div></aside></div>`;
+    <aside><div class="card claimant-card"><div class="claimant-header"><div class="claimant-avatar">CL</div><div><div class="claimant-name">Claimant profile</div><div class="claimant-ref">Select a claim to inspect</div></div></div><div class="detail-grid"><div class="detail-item"><small>Preferred language</small><strong>Sinhala · Tamil · English</strong></div><div class="detail-item"><small>Nominee support</small><strong>Recorded per claim</strong></div></div><div class="notice-box">NIC values are excluded from staff API responses. New demo claims store no NIC; optional fictional files are stored locally with role-gated downloads.</div></div><div class="card" style="margin-top:13px"><div class="card-heading"><h2>Privacy by design</h2></div><div class="card-pad muted small">The authenticated public view returns only the verified claimant's name, claim reference, lot, status, preferred language and update date—not contact, bank, identity-document or compensation details.</div></div></aside></div>`;
 }
 
 function objectionsPage() {
+  const activeObjections = appData.objections.filter((item) => !/resolved|closed|complete/i.test(item.status));
+  const upcomingHearings = activeObjections.filter((item) => item.hearing && new Date(item.hearing) >= new Date()).sort((a, b) => new Date(a.hearing) - new Date(b.hearing));
+  const nextHearing = upcomingHearings[0];
+  const evidenceRequests = activeObjections.filter((item) => /evidence/i.test(item.status)).length;
+  const courtReferrals = appData.objections.filter((item) => /court/i.test(item.status)).length + appData.legalCases.filter((item) => /court/i.test(item.status)).length;
   return `${pageHead("Objections & inquiry", "Hearing schedules, representations, evidence and inquiry outcomes.", button("＋ Record objection", "record-objection", "primary"))}
-    <div class="stats-grid">${statCard("Open objections", appData.objections.length, "Across active lots", "⚖")}${statCard("Next hearing", "12 Jan", "LOT-003 · Matara", "◷")}${statCard("Evidence requests", "4", "Awaiting response", "▤")}${statCard("Court referrals", "1", "LOT-007", "§")}</div>
+    <div class="stats-grid">${statCard("Open objections", activeObjections.length, "Across active lots", "⚖")}${statCard("Next hearing", nextHearing ? dateLabel(nextHearing.hearing) : "None scheduled", nextHearing ? `${nextHearing.lot} · ${nextHearing.id}` : "No future hearing date", "◷")}${statCard("Evidence follow-ups", evidenceRequests, "Open objection records", "▤")}${statCard("Court referrals", courtReferrals, "Objections and legal cases", "§")}</div>
     <section class="card"><div class="card-heading"><h2>Objections and inquiries</h2><span>Claimant rights and hearing trail</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Reference</th><th>Lot / claimant</th><th>Issue type</th><th>Filed</th><th>Hearing</th><th>Status</th><th>Owner</th></tr></thead><tbody>${appData.objections.map((o) => `<tr><td><a class="text-link" href="#legal">${escapeHtml(o.id)}</a></td><td>${escapeHtml(o.lot)}<div class="muted small">${escapeHtml(o.claimant)}</div></td><td>${escapeHtml(o.type)}</td><td>${escapeHtml(dateLabel(o.filed))}</td><td>${escapeHtml(dateLabel(o.hearing))}</td><td>${pill(o.status)}</td><td>${escapeHtml(o.owner)}</td></tr>`).join("")}</tbody></table></div></section>
     <div class="notice-box" style="margin-top:13px">Procedural deadlines and inquiry outcomes must be validated by the responsible statutory officer. This demo does not calculate legal time limits.</div>`;
 }
 
 function valuationPage() {
+  const valuations = appData.valuations || [];
+  const awards = appData.awardRecords || [];
+  const awaitingReview = valuations.filter((item) => !/approved|complete|final/i.test(item.status)).length;
+  const courtReferrals = appData.objections.filter((item) => /court/i.test(item.status)).length + appData.legalCases.filter((item) => /court/i.test(item.status)).length;
+  const valuationRows = appData.lots.map((lot) => {
+    const valuation = valuations.find((item) => item.lot === lot.id);
+    const award = awards.find((item) => item.lot === lot.id);
+    const objection = appData.objections.find((item) => item.lot === lot.id);
+    const recordedAmount = Number(award ? award.amount : valuation?.amount);
+    return { lot, valuation, award, objection, amountLabel: Number.isFinite(recordedAmount) ? money(recordedAmount) : "—" };
+  });
   return `${pageHead("Valuation & awards", "Assessment inputs, valuation review, awards and appeal readiness.", button("＋ New valuation", "new-valuation", "primary"))}
-    <div class="stats-grid">${statCard("Valuations submitted", "96", "Of 128 project lots", "◈")}${statCard("Awaiting review", "18", "Valuation officer queue", "◷")}${statCard("Awards prepared", "72", "Review before issue", "▤")}${statCard("Referred to court", "1", "Disputed compensation", "§")}</div>
-    <section class="card"><div class="card-heading"><h2>Sample award register</h2><span>Fictional values for demo only</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Lot / claimant</th><th>Land use</th><th>Valuation status</th><th>Offer / award</th><th>Objection</th><th>Stage</th></tr></thead><tbody>${appData.lots.slice(0, 6).map((lot, index) => `<tr><td><strong>${escapeHtml(lot.id)}</strong><div class="muted small">${escapeHtml(lot.owner)}</div></td><td>${escapeHtml(lot.landUse)}</td><td>${pill(index < 3 ? "Reviewed" : "Awaiting review")}</td><td>${money([6400000, 8750000, 5200000, 6800000, 3950000, 4250000][index])}</td><td>${index === 2 ? pill("Objection filed") : "—"}</td><td>${escapeHtml(lot.stage)}</td></tr>`).join("")}</tbody></table></div></section>
+    <div class="stats-grid">${statCard("Valuation records", valuations.length, "Persisted project valuations", "◈")}${statCard("Awaiting review", awaitingReview, "Unapproved valuation records", "◷")}${statCard("Awards prepared", awards.length, "Saved award decisions", "▤")}${statCard("Referred to court", courtReferrals, "Open demo court matters", "§")}</div>
+    <section class="card"><div class="card-heading"><h2>Lot valuation and award register</h2><span>Values from persisted demo records</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Lot / claimant</th><th>Land use</th><th>Valuation status</th><th>Offer / award</th><th>Objection</th><th>Stage</th></tr></thead><tbody>${valuationRows.map(({ lot, valuation, objection, amountLabel }) => `<tr><td><strong>${escapeHtml(lot.id)}</strong><div class="muted small">${escapeHtml(lot.owner)}</div></td><td>${escapeHtml(lot.landUse)}</td><td>${valuation ? pill(valuation.status) : "Not requested"}</td><td>${amountLabel}</td><td>${objection ? pill(objection.status) : "—"}</td><td>${escapeHtml(lot.stage)}</td></tr>`).join("")}</tbody></table></div></section>
     ${appData.valuations.length || appData.awardRecords.length ? `<section class="card" style="margin-top:14px"><div class="card-heading"><h2>Saved valuation and award actions</h2><span>Local persistent records</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Record</th><th>Lot</th><th>Value</th><th>Status</th><th>Owner</th></tr></thead><tbody>${appData.valuations.map((item) => `<tr><td>${escapeHtml(item.id)} · valuation</td><td>${escapeHtml(item.lot)}</td><td>${item.amount ? money(Number(item.amount)) : "—"}</td><td>${pill(item.status)}</td><td>${escapeHtml(item.actor)}</td></tr>`).join("")}${appData.awardRecords.map((item) => `<tr><td>${escapeHtml(item.id)} · award</td><td>${escapeHtml(item.lot)}</td><td>${item.amount ? money(Number(item.amount)) : "—"}</td><td>${pill(item.status)}</td><td>${escapeHtml(item.actor)}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
     <div class="notice-box" style="margin-top:13px">All figures shown are fabricated demonstration data. Statutory assessment methods, valuation authority and appeal deadlines require the governing documents and agency approval.</div>`;
 }
 
 function compensationPage() {
+  const payments = appData.payments || [];
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const pendingPayments = payments.filter((item) => /review|pending|draft/i.test(item.status)).length;
+  const paidThisMonth = payments.filter((item) => item.status === "Paid" && String(item.date || "").slice(0, 7) === currentMonth).reduce((total, item) => total + Number(item.amount || 0), 0);
+  const courtDeposits = (appData.courtDeposits || []).length + payments.filter((item) => /court deposit/i.test(`${item.type} ${item.status}`)).length;
   return `${pageHead("Compensation", "Voucher preparation, approvals, payment and court deposits.", button("＋ Prepare voucher", "prepare-voucher", "primary"))}
-    <div class="stats-grid">${statCard("Pending approval", "8", "Accounts queue", "◷")}${statCard("Paid this month", money(124500000), "Demonstration total", "↗")}${statCard("Court deposits", "3", "Disputed / unclaimed", "§")}${statCard("Beneficiary checks", "5", "Verification required", "✓")}</div>
+    <div class="stats-grid">${statCard("Pending approval", pendingPayments, "Voucher records awaiting Accounts", "◷")}${statCard("Paid this month", money(paidThisMonth), "Fictional demo payments", "↗")}${statCard("Court deposits", courtDeposits, "Recorded in deposits and voucher registers", "§")}${statCard("Payment records", payments.length, "All saved voucher / payment entries", "✓")}</div>
     <section class="card"><div class="card-heading"><h2>Voucher register</h2><span>All sample amounts are fictional</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Voucher</th><th>Lot / claimant</th><th>Type</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody>${appData.payments.map((item) => `<tr><td class="text-link">${escapeHtml(item.voucher)}</td><td>${escapeHtml(item.lot)}<div class="muted small">${escapeHtml(item.claimant)}</div></td><td>${escapeHtml(item.type)}</td><td>${item.amount ? money(item.amount) : "Held for court"}</td><td>${pill(item.status)}</td><td>${escapeHtml(dateLabel(item.date))}</td></tr>`).join("")}</tbody></table></div></section>
     <div class="notice-box" style="margin-top:13px">Never use this demonstration interface to transmit actual banking details or initiate payments. Financial integrations are intentionally not configured.</div>`;
 }
@@ -525,10 +586,16 @@ function compensationPage() {
 function legalPage() {
   const matters = [
     ...appData.objections.map((o) => ({ id: o.id, lot: o.lot, claimant: o.claimant, matter: o.type, nextDate: o.hearing, status: o.status, owner: o.owner })),
-    ...appData.legalCases.map((item) => ({ id: item.id, lot: item.lot, claimant: item.claimant, matter: item.matter, nextDate: item.nextDate, status: item.status, owner: item.owner }))
+    ...appData.legalCases.map((item) => ({ id: item.id, lot: item.lot, claimant: item.claimant, matter: item.matter, nextDate: item.nextDate, status: item.status, owner: item.owner })),
+    ...appData.workItems.filter((item) => item.areaId === "LAM-015" && item.action === "appeal").map((item) => ({ id: item.id, lot: item.lot, claimant: item.fields.claimantName || "—", matter: `${item.fields.reviewLevel || "Review"} appeal`, nextDate: item.fields.nextDate, status: item.status, owner: item.actor }))
   ];
+  const today = new Date();
+  const activeMatters = matters.filter((item) => !/resolved|closed|complete/i.test(item.status));
+  const upcomingHearings = activeMatters.filter((item) => item.nextDate && new Date(item.nextDate) >= today).sort((a, b) => new Date(a.nextDate) - new Date(b.nextDate));
+  const courtReferrals = appData.objections.filter((item) => /court/i.test(item.status)).length + appData.legalCases.filter((item) => /court/i.test(item.status)).length;
+  const legalReminders = appData.notifications.filter((item) => item.recipientRole === "legal" && /pending|overdue/i.test(item.status)).length;
   return `${pageHead("Appeals & legal", "Objection hearings, court referrals, appeal decisions and legal recordkeeping.", button("＋ Add legal matter", "add-legal", "primary"))}
-    <div class="stats-grid">${statCard("Active matters", "4", "Objections and appeals", "§")}${statCard("Hearings scheduled", "2", "Next: 12 Jan 2027", "◷")}${statCard("Court referral", "1", "LOT-007 · Matara", "⚖")}${statCard("Documents due", "3", "Evidence / response", "▤")}</div>
+    <div class="stats-grid">${statCard("Active matters", activeMatters.length, "Objections, cases and appeals", "§")}${statCard("Hearings scheduled", upcomingHearings.length, upcomingHearings.length ? `Next: ${dateLabel(upcomingHearings[0].nextDate)}` : "No future hearing date", "◷")}${statCard("Court referrals", courtReferrals, "Open demo court matters", "⚖")}${statCard("Legal reminders", legalReminders, "Pending legal notifications", "▤")}</div>
     <section class="card"><div class="card-heading"><h2>Legal matter register</h2><span>Access restricted by role in operational deployment</span></div><div class="table-wrap"><table class="table"><thead><tr><th>Reference</th><th>Lot / claimant</th><th>Matter</th><th>Next date</th><th>Status</th><th>Responsible</th></tr></thead><tbody>${matters.map((item) => `<tr><td class="text-link">${escapeHtml(item.id)}</td><td>${escapeHtml(item.lot)} · ${escapeHtml(item.claimant)}</td><td>${escapeHtml(item.matter)}</td><td>${escapeHtml(dateLabel(item.nextDate))}</td><td>${pill(item.status)}</td><td>${escapeHtml(item.owner)}</td></tr>`).join("")}</tbody></table></div></section>
     <div class="notice-box" style="margin-top:13px">Case numbers, court names and hearing dates in this demo are illustrative. Legal advice and case filings must be handled through approved channels.</div>`;
 }
@@ -540,9 +607,18 @@ function resettlementPage() {
     ...appData.resettlements.map((item) => ({ type: item.assignment || "Resettlement", reference: item.id, lot: item.lot, status: item.status })),
     ...appData.divestitures.map((item) => ({ type: "Section 39A", reference: item.id, lot: item.lot, status: item.status }))
   ];
+  const closeOutProgress = [
+    ["Possession records", appData.possessionRecords.length],
+    ["Expedited possession", appData.possessionRecords.filter((item) => item.route === "expedited").length],
+    ["Court deposits", appData.courtDeposits.length],
+    ["Vesting records", appData.vestingRecords.length],
+    ["Divestitures", appData.divestitures.length],
+    ["Resettlement records", appData.resettlements.length],
+    ["Retention actions", appData.workItems.filter((item) => item.areaId === "LAM-022").length]
+  ];
   return `${pageHead("Possession & resettlement", "Taking possession, vesting, relocation support and retention readiness.", button("＋ Add possession record", "add-possession", "primary"))}
     <div class="stats-grid">${statCard("Possession records", appData.possessionRecords.length, "Persisted in the local demo register", "⌂")}${statCard("Vesting records", appData.vestingRecords.length, "Section 44 / fixed asset entries", "✓")}${statCard("Resettlement assignments", appData.resettlements.length, "Including assignment swaps", "♙")}${statCard("Retention actions", appData.workItems.filter((item) => item.areaId === "LAM-022").length, "Retain / release records", "▤")}</div>
-    <div class="two-column"><section class="card"><div class="card-heading"><h2>Possession & vesting progress</h2><span>Section 24–44 close-out</span></div><div class="stage-list">${[["Section 24 · Possession authority","84 notices"],["Section 25 · Taking possession","72 lots"],["Section 26 · Vesting preparation","72 files"],["Section 38A · Urgent possession","Expedited route"],["Section 38 · Vesting order","72 orders"],["Section 39 · Vesting publication","69 published"],["Section 43 · Resettlement","11 plans"],["Section 44 · Records retention","2 closed"]].map(([label, value], i) => `<div class="stage-row"><span class="stage-symbol ${i > 3 ? "pending" : ""}">${i < 4 ? "✓" : "·"}</span><div><strong>${label}</strong><small>${value} · ${i < 4 ? "in progress" : "queued"}</small></div>${pill(i < 4 ? "In progress" : "Pending")}</div>`).join("")}</div></section>
+    <div class="two-column"><section class="card"><div class="card-heading"><h2>Possession & vesting records</h2><span>Persisted local demo state</span></div><div class="stage-list">${closeOutProgress.map(([label, count]) => `<div class="stage-row"><span class="stage-symbol ${count ? "" : "pending"}">${count ? "✓" : "·"}</span><div><strong>${label}</strong><small>${count} saved record${count === 1 ? "" : "s"}</small></div>${pill(count ? "Recorded" : "No records")}</div>`).join("")}</div></section>
     <section class="card"><div class="card-heading"><h2>Resettlement safeguards</h2></div><div class="card-pad"><div class="notice-box">Demo summary only. Household eligibility, displacement impacts, livelihood restoration and resettlement entitlements must follow the approved project framework and current law.</div><div class="detail-grid"><div class="detail-item"><small>Households identified</small><strong>${appData.resettlements.length}</strong></div><div class="detail-item"><small>Plans reviewed</small><strong>${appData.resettlements.filter((item) => /review|complete|approved/i.test(item.status)).length}</strong></div><div class="detail-item"><small>Open divesting records</small><strong>${appData.divestitures.length}</strong></div><div class="detail-item"><small>Retention actions</small><strong>${appData.workItems.filter((item) => item.areaId === "LAM-022").length}</strong></div></div></div></section></div>
     <section class="card"><div class="card-heading"><h2>Saved close-out and relocation records</h2><span>${records.length} persistent records</span></div>${records.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Record type</th><th>Reference</th><th>Lot</th><th>Status</th></tr></thead><tbody>${records.map((item) => `<tr><td>${escapeHtml(item.type)}</td><td>${escapeHtml(item.reference)}</td><td>${escapeHtml(item.lot)}</td><td>${pill(item.status)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty-hint">No possession, vesting, divesting or resettlement actions have been saved.</div>`}</section>`;
 }
@@ -644,6 +720,22 @@ function downloadReport(kind) {
 function openModal(title, body, onSubmit, submitLabel = "Save draft") {
   modalHandler = onSubmit;
   app.insertAdjacentHTML("beforeend", `<div class="modal-backdrop" id="modal-backdrop"><form class="modal" id="action-modal"><div class="modal-head"><h2>${escapeHtml(title)}</h2><button type="button" class="modal-close" id="modal-close" aria-label="Close">×</button></div>${body}<div class="modal-actions"><button type="button" class="btn btn-outline" id="modal-cancel">Cancel</button><button type="submit" class="btn btn-primary">${escapeHtml(submitLabel)}</button></div></form></div>`);
+  document.querySelectorAll("[data-document-download]").forEach((button) => button.addEventListener("click", async () => {
+    try {
+      const response = await fetch(`/api/documents/${encodeURIComponent(button.dataset.documentDownload)}/download`, { credentials: "same-origin" });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || "The document could not be downloaded.");
+      }
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = "";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  }));
   const close = () => document.querySelector("#modal-backdrop")?.remove();
   document.querySelector("#modal-close").addEventListener("click", close);
   document.querySelector("#modal-cancel").addEventListener("click", close);
@@ -700,13 +792,18 @@ function showClaimant(claimantId) {
   const claimant = appData.claimants.find((item) => item.id === claimantId);
   if (!claimant) return;
   const records = appData.documentRecords.filter((item) => item.claimantReference === claimant.id);
-  openModal(`${escapeHtml(claimant.name)} · Claim profile`, `<div class="claimant-header"><div class="claimant-avatar">${escapeHtml(initials(claimant.name))}</div><div><div class="claimant-name">${escapeHtml(claimant.name)}</div><div class="claimant-ref">${escapeHtml(claimant.id)} · ${escapeHtml(claimant.lot)}</div></div>${pill(claimant.status)}</div><div class="detail-grid"><div class="detail-item"><small>Claim type</small><strong>${escapeHtml(claimant.claim)}</strong></div><div class="detail-item"><small>Preferred language</small><strong>${escapeHtml(claimant.language)}</strong></div><div class="detail-item"><small>Nominee</small><strong>${escapeHtml(claimant.nominee)}</strong></div><div class="detail-item"><small>Evidence metadata</small><strong>${records.length} saved records · ${claimant.documents} seeded</strong></div></div><div class="document-row"><span>Title / deed evidence</span>${pill("Metadata checklist")}</div><div class="document-row"><span>Identity verification</span>${pill("Staff-only")}</div><div class="document-row"><span>Nominee authorization</span>${pill(claimant.nominee === "None" ? "Not applicable" : "Metadata checklist")}</div>${records.map((item) => `<div class="document-row"><span>${escapeHtml(item.documentType)} · ${escapeHtml(item.documentReference)} · ${escapeHtml(item.language)}</span>${pill(item.status)}</div>`).join("")}<div class="notice-box" style="margin-top:13px">Evidence is recorded as metadata only. This prototype does not upload or store file contents; never enter real identity documents or sensitive evidence.</div>`, () => {});
-  document.querySelector(".modal-actions").innerHTML = `<button type="button" class="btn btn-outline" id="modal-cancel">Close</button><button type="button" class="btn btn-light" id="record-evidence">Record evidence metadata</button>`;
+  const canManageEvidence = ["acquisition-officer", "lands-division", "legal"].includes(sessionUser.role);
+  openModal(`${escapeHtml(claimant.name)} · Claim profile`, `<div class="claimant-header"><div class="claimant-avatar">${escapeHtml(initials(claimant.name))}</div><div><div class="claimant-name">${escapeHtml(claimant.name)}</div><div class="claimant-ref">${escapeHtml(claimant.id)} · ${escapeHtml(claimant.lot)}</div></div>${pill(claimant.status)}</div><div class="detail-grid"><div class="detail-item"><small>Claim type</small><strong>${escapeHtml(claimant.claim)}</strong></div><div class="detail-item"><small>Preferred language</small><strong>${escapeHtml(claimant.language)}</strong></div><div class="detail-item"><small>Nominee</small><strong>${escapeHtml(claimant.nominee)}</strong></div><div class="detail-item"><small>Evidence records</small><strong>${records.length} saved · ${claimant.documents} seeded</strong></div></div><div class="document-row"><span>Title / deed evidence</span>${pill("Metadata checklist")}</div><div class="document-row"><span>Identity verification</span>${pill("Staff-only")}</div><div class="document-row"><span>Nominee authorization</span>${pill(claimant.nominee === "None" ? "Not applicable" : "Metadata checklist")}</div>${records.map((item) => `<div class="document-row"><span>${escapeHtml(item.documentType)} · ${escapeHtml(item.documentReference)} · ${escapeHtml(item.language)}</span>${item.metadataOnly ? pill(item.status) : canManageEvidence ? `<button class="btn btn-outline" type="button" data-document-download="${escapeHtml(item.id)}">Download</button>` : pill("Restricted")}</div>`).join("")}<div class="notice-box" style="margin-top:13px">Use fictional evidence only. Uploaded demo files are stored locally and downloads are restricted to authorized document roles.</div>`, () => {});
+  document.querySelector(".modal-actions").innerHTML = `<button type="button" class="btn btn-outline" id="modal-cancel">Close</button><button type="button" class="btn btn-light" id="record-evidence">Add evidence</button>`;
   document.querySelector("#modal-cancel").addEventListener("click", () => document.querySelector("#modal-backdrop").remove());
-  document.querySelector("#record-evidence").addEventListener("click", () => {
-    document.querySelector("#modal-backdrop").remove();
-    openWorkArea("LAM-025", { claimantReference: claimant.id, claimantName: claimant.name, lot: claimant.lot, language: claimant.language, documentType: "Evidence record", action: "record" });
-  });
+  if (canManageEvidence) {
+    document.querySelector("#record-evidence").addEventListener("click", () => {
+      document.querySelector("#modal-backdrop").remove();
+      openWorkArea("LAM-025", { claimantReference: claimant.id, claimantName: claimant.name, lot: claimant.lot, language: claimant.language, documentType: "Evidence record", action: "record" });
+    });
+  } else {
+    document.querySelector("#record-evidence").remove();
+  }
 }
 
 function showToast(message, error = false) {

@@ -20,7 +20,7 @@ The server binds to loopback only. Keep it local; it is not intended to be expos
 
 Staff sign in with a role and the shared demo-only password `Demo-Only-NotASecret-2026!`. Available roles are Acquisition Officer, Lands Division, Highway / Project, Survey, Valuation, Line Ministry, Land Ministry, Legal, and Accounts. Passwords are stored as per-account salted PBKDF2-SHA256 hashes; five unsuccessful attempts temporarily lock that role/email and client address. Signed-in staff can change their password; doing so invalidates the account's existing sessions and rotates the current session. Sessions are held in memory, expire after eight hours, and use HttpOnly, SameSite=Strict cookies. This is demo authentication, not organizational SSO.
 
-The first server run copies `data\demo-users.json` to `.data\users.json`. Password changes persist in that local file. To reset demo accounts and passwords, stop the server and delete the specific `.data\users.json` file; the seed accounts and shared demo password are copied again at next start. Do not use the published demo credential for any real account.
+The first server run copies `data\demo-users.json` to `.data\users.json`. Password changes persist in that local file. To reset demo accounts and passwords, stop the server and delete the specific `.data\users.json` file; the seed accounts and shared demo password are copied again at next start. To reset uploaded test documents, stop the server and remove the specific `.data\documents` directory. Do not use the published demo credential for any real account.
 
 Claimants use the separate status service: the server verifies a fictional seeded NIC, then issues a claimant-scoped session.
 
@@ -31,15 +31,17 @@ The claimant demo accepts fictional seed NICs such as `000000000V`. After verifi
 - Project register with SLRAMS, road, district, area, project route and lot progress.
 - A role-owned statutory sequence from initiation and tracing through Section 44, including Section 38A on the expedited route.
 - Sections 2–44 are represented in sequence. Sections lacking source-PDF mapping are explicitly marked "procedure mapping required" and do not silently claim statutory behavior.
+- Section 4 route approval updates the project route; route changes are blocked after the corresponding Section 38A or normal-route possession / vesting branch has begun.
 - A navigable LAM 001–028 workbench with role-gated, persistent project, tracing, notice, claim, inquiry, valuation, award, appeal, deposit, payment, possession, vesting, divesting, resettlement, retention, document, notification, report and audit records.
 - Server-side role checks, one-current-stage gating, required completion notes, dual-authority and applicable DS-consent checks, SLRAMS demo validation, a configurable minimum inquiry-notice gate, valuation-before-award, and appeal-finality-before-vesting.
 - Normal-route possession requires payment or a court deposit; expedited possession requires completed Section 38A authority and can calculate clearly labeled demo interest.
-- Schematic lot map, lot status/risk cards, claimant register, preferred language, nominee and evidence checklist.
+- Schematic lot map, lot status/risk cards that advance with saved workflow records, a data-derived risk profile and lot-register coverage summary, claimant register, preferred language, nominee and evidence checklist.
+- Optional PDF, PNG, JPEG and UTF-8 text evidence attachments (5 MiB maximum) stored under the local `.data\documents` directory. Uploads are signature/type checked, kept outside the public web root, recorded in the audit trail and downloadable only by the assigned document roles.
 - Objections, inquiry/hearing, valuation, awards, appeals, legal matters, vouchers, compensation, possession, vesting, resettlement, retention and audit screens backed by saved local records.
 - Clearly labeled local simulations for SLRAMS, Survey, Government Printer, Valuation, ministries, Registrar General, AP Finance, Fixed Assets and project management; no external calls are made.
-- Multilingual document/evidence metadata, deadline reminders, management/road/lot CSV reports, responsive layout and local search/filter controls.
+- Multilingual document/evidence records, deadline reminders, management/road/lot CSV reports, responsive layout and local search/filter controls.
 
-All seed records, names, references, amounts, dates and NICs are fictional. Evidence and document entries store metadata only; no file content is uploaded. The map is schematic and not cadastral data. The 14-day inquiry notice interval is an editable demo policy, not a statutory period.
+All seed records, names, references, amounts, dates and NICs are fictional. Uploaded documents must also be fictional and non-sensitive: the local files are not encrypted, malware-scanned, backed up or suitable for real claimant evidence. The map is schematic and not cadastral data. The 14-day inquiry notice interval is an editable demo policy, not a statutory period.
 
 ## Tests
 
