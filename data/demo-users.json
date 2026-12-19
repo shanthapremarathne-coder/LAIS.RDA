@@ -1,0 +1,11 @@
+[
+  { "id": "demo-acquisition-officer", "email": "acquisition.officer@demo.lais.local", "role": "acquisition-officer", "name": "Amara Perera", "initials": "AP", "salt": "afzPEmfH6KmifVppV1EQHQ==", "passwordHash": "YxYFSonUFENvArrRc5zJjkQJiHZF9PlUBcvrOf8JRbU=", "iterations": 160000 },
+  { "id": "demo-lands-division", "email": "lands.division@demo.lais.local", "role": "lands-division", "name": "Dinesh Jayawardena", "initials": "DJ", "salt": "86rif9SIHlgc+ShDFf9SUg==", "passwordHash": "5MtyRM8QTAOSYzlQITqAxB8M680HZl4etKjzapW7KFM=", "iterations": 160000 },
+  { "id": "demo-highway-project", "email": "highway.project@demo.lais.local", "role": "highway-project", "name": "Malith Fernando", "initials": "MF", "salt": "+m9iDRjIkIJC5UQTSuFU9A==", "passwordHash": "jJTbNbl4ItGs/kNTJYcrr3Oy4uVSj1Zpc6oMxvlNOFk=", "iterations": 160000 },
+  { "id": "demo-survey", "email": "survey@demo.lais.local", "role": "survey", "name": "Tharushi Silva", "initials": "TS", "salt": "6hU9zG1FpbZBsx7LKzx5Ug==", "passwordHash": "Uz2pt7hv3wL2tN/DfqvggEoLXr6jyWYNm9hCmp/G13s=", "iterations": 160000 },
+  { "id": "demo-valuation", "email": "valuation@demo.lais.local", "role": "valuation", "name": "Nuwan Bandara", "initials": "NB", "salt": "U/jhjsb9/zSm6MrhLqdQFw==", "passwordHash": "Aqp2L3hTkeVUvPEGTwI6zARriqXoRjR9mgQYbAqkM28=", "iterations": 160000 },
+  { "id": "demo-line-ministry", "email": "line.ministry@demo.lais.local", "role": "line-ministry", "name": "Ruwani Senanayake", "initials": "RS", "salt": "iFo/kCAcrBImEYYewCot9g==", "passwordHash": "cFrPEsyrVf2fnJQMmW+LYnakxEhtERAarm5vEy+fXz8=", "iterations": 160000 },
+  { "id": "demo-land-ministry", "email": "land.ministry@demo.lais.local", "role": "land-ministry", "name": "Kavindu Dias", "initials": "KD", "salt": "wFuRsY8s1ku2D0wAA9Ahhw==", "passwordHash": "5zkGJhfEIdyMB6kdgqrwLT2Dathtnq5Cwdcnbh+iJuo=", "iterations": 160000 },
+  { "id": "demo-legal", "email": "legal@demo.lais.local", "role": "legal", "name": "Ishara de Alwis", "initials": "IA", "salt": "iFGHTuYuKuxOMNsu3Hf/SQ==", "passwordHash": "2cWTwfvSQ+BB9+7MJ3HACr2zIMQSupGlbgpOo6FwOb8=", "iterations": 160000 },
+  { "id": "demo-accounts", "email": "accounts@demo.lais.local", "role": "accounts", "name": "Sajith Wickrama", "initials": "SW", "salt": "fG1SUur6rcj9cEdMeYRbAw==", "passwordHash": "JzFVXRAfOFWJAMu/If5ay80P3fipEDDd0LvXq2C3d8E=", "iterations": 160000 }
+]

@@ -5,6 +5,7 @@ $serverPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'server.ps1'
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("laisrda-test-" + [Guid]::NewGuid().ToString('N'))
 $logPath = Join-Path ([System.IO.Path]::GetTempPath()) ("laisrda-server-" + [Guid]::NewGuid().ToString('N') + '.log')
 $errorPath = "$logPath.err"
+$demoPassword = 'Demo-Only-NotASecret-2026!'
 $process = $null
 $assertions = 0
 
@@ -58,6 +59,14 @@ try {
     Assert-True ($seed.workAreas.Count -eq 28 -and $seed.integrationProviders.Count -ge 8) 'Seed includes all 28 LAM work areas and simulated agency integrations'
     Assert-Status { Invoke-WebRequest -Uri "$baseUrl/api/app-data" -UseBasicParsing -TimeoutSec 2 } 401 'Protected application API rejects anonymous requests'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/claimant-status" -Method Get } 401 'Claimant status requires a verified session'
+    $invalidLogin = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $invalidLogin -ContentType 'application/json' -Body '{"role":"survey","password":"incorrect-demo-password"}' } 401 'Staff login rejects an incorrect password'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $invalidLogin } 401 'Failed staff login does not establish a session'
+    $lockoutRole = 'authentication-lockout-test'
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"role`":`"$lockoutRole`",`"password`":`"wrong`"}" } 401 "Unknown role login attempt $($attempt + 1) is rejected"
+    }
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"role`":`"$lockoutRole`",`"password`":`"wrong`"}" } 429 'Repeated failed staff logins are temporarily locked'
     $publicSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $null = Invoke-RestMethod -Uri "$baseUrl/api/claimant-login" -Method Post -WebSession $publicSession -ContentType 'application/json' -Body '{"nic":"000000000V"}'
     $publicIdentity = Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $publicSession
@@ -71,7 +80,7 @@ try {
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/claimant-status" -Method Get -WebSession (New-Object Microsoft.PowerShell.Commands.WebRequestSession) } 401 'An unrelated session cannot read claimant status'
 
     $surveySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{"role":"survey"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body "{`"role`":`"survey`",`"password`":`"$demoPassword`"}"
     $surveyData = Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $surveySession
     $surveyClaimantsWithNic = @($surveyData.data.claimants | Where-Object { $_.nic })
     Assert-True ($surveyData.data.claimants.Count -eq $seed.claimants.Count -and $surveyClaimantsWithNic.Count -eq 0) 'Staff app-data response omits raw claimant NIC values'
@@ -82,7 +91,7 @@ try {
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $publicSession -ContentType 'application/json' -Body '{"areaId":"LAM-001","action":"record","fields":{"reference":"PUBLIC"}}' } 403 'Public claimant cannot create staff workflow records'
 
     $staffSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"role":"acquisition-officer"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body "{`"role`":`"acquisition-officer`",`"password`":`"$demoPassword`"}"
     $data = Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $staffSession
     Assert-True ($data.data.project.id -eq 'LA-2025-014') 'Role-based login opens the seeded acquisition'
     Assert-True ($data.data.project.name -eq $seed.project.name) 'Project names retain UTF-8 characters in the API'
@@ -90,7 +99,7 @@ try {
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Approved","authorityTwo":"Approved"}}' } 403 'Workflow-area actions enforce their assigned roles'
 
     $lineSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"role":"line-ministry"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body "{`"role`":`"line-ministry`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $lineSession -ContentType 'application/json' -Body '{"areaId":"LAM-003","action":"approve","fields":{"authorityOne":"Pending","authorityTwo":"Approved","dsDivision":"Beliatta","dsConsent":"Not required","reference":"AUTH-01"}}' } 409 'Section 2 approval requires both authority decisions'
     $storePath = Join-Path $testRoot 'acquisitions.json'
     $gateStore = Get-Content -LiteralPath $storePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -104,26 +113,27 @@ try {
     [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $gateStore -Depth 20), [System.Text.Encoding]::UTF8)
 
     $highwaySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $highwaySession -ContentType 'application/json' -Body '{"role":"highway-project"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $highwaySession -ContentType 'application/json' -Body "{`"role`":`"highway-project`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $highwaySession -ContentType 'application/json' -Body '{"areaId":"LAM-002","action":"validate","fields":{"slramsId":"SLR-WRONG","roadCode":"A2","chainageStart":"KM 14+200","chainageEnd":"KM 26+500","dsDivision":"Beliatta"}}' } 409 'SLRAMS validation rejects mismatched project references'
     $slramsResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $highwaySession -ContentType 'application/json' -Body '{"areaId":"LAM-002","action":"validate","fields":{"slramsId":"SLR-24-00817","roadCode":"A2","chainageStart":"KM 14+200","chainageEnd":"KM 26+500","dsDivision":"Beliatta"}}'
     Assert-True ($slramsResult.item.status -eq 'Validated') 'Matching road, chainage and DS values pass simulated SLRAMS validation'
 
     $landsWorkflowSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"role":"lands-division"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body "{`"role`":`"lands-division`",`"password`":`"$demoPassword`"}"
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s12/start" -Method Post -WebSession $surveySession -ContentType 'application/json' -Body '{}' } 409 'Future statutory stage cannot start before the current stage is complete'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-010","action":"schedule","fields":{"lot":"LOT-003","noticeDate":"2026-12-01","hearingDate":"2026-12-10","reference":"INQ-SHORT"}}' } 409 'Inquiry scheduling rejects less than the configured demo notice period'
     $inquiryResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $landsWorkflowSession -ContentType 'application/json' -Body '{"areaId":"LAM-010","action":"schedule","fields":{"lot":"LOT-003","noticeDate":"2026-12-01","hearingDate":"2026-12-20","reference":"INQ-VALID"}}'
     Assert-True ($inquiryResult.item.status -eq 'Scheduled') 'Inquiry schedule persists when the demo notice interval is met'
 
     $valuationSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"role":"valuation"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body "{`"role`":`"valuation`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000"}}' } 409 'Award cannot proceed before an approved lot valuation'
     $valuationResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-013","action":"approve","fields":{"lot":"LOT-003","valuationReference":"VAL-003","valuationAmount":"5200000","reportReference":"VR-003"}}'
     Assert-True ($valuationResult.item.status -eq 'Approved') 'Valuation report approval is persisted'
     $awardResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $valuationSession -ContentType 'application/json' -Body '{"areaId":"LAM-014","action":"award","fields":{"lot":"LOT-003","awardReference":"AWD-003","amount":"5200000"}}'
     Assert-True ($awardResult.item.status -eq 'Awarded' -and $awardResult.data.awardRecords[0].lot -eq 'LOT-003') 'Section 17 award becomes visible in its saved register'
     $accountsSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"role":"accounts"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body "{`"role`":`"accounts`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","acceptance":"Disputed","voucherReference":"VCH-TEST","amount":"5200000"}}' } 409 'Payment requires claimant acceptance and a voucher reference'
     $paymentResult = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $accountsSession -ContentType 'application/json' -Body '{"areaId":"LAM-017","action":"pay","fields":{"lot":"LOT-003","claimantName":"K. Fernando","acceptance":"Accepted","voucherReference":"VCH-TEST","amount":"5200000"}}'
     Assert-True ($paymentResult.item.status -eq 'Paid' -and $paymentResult.data.integrationEvents[0].externalCallMade -eq $false) 'AP payment simulation persists a paid demo record without external calls'
@@ -145,7 +155,7 @@ try {
 
     $null = Invoke-RestMethod -Uri "$baseUrl/api/logout" -Method Post -WebSession $staffSession -ContentType 'application/json' -Body '{}'
     $landsSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsSession -ContentType 'application/json' -Body '{"role":"lands-division"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $landsSession -ContentType 'application/json' -Body "{`"role`":`"lands-division`",`"password`":`"$demoPassword`"}"
     $updated = Invoke-RestMethod -Uri "$baseUrl/api/workflow/s11/complete" -Method Post -WebSession $landsSession -ContentType 'application/json' -Body '{"note":"Declaration reference test-001"}'
     $completed = @($updated.data.stages | Where-Object { $_.id -eq 's11' })[0]
     $next = @($updated.data.stages | Where-Object { $_.id -eq 's12' })[0]
@@ -163,10 +173,10 @@ try {
     }
     [System.IO.File]::WriteAllText($storePath, (ConvertTo-Json -InputObject $normalStore -Depth 20), [System.Text.Encoding]::UTF8)
     $ministrySession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"role":"land-ministry"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body "{`"role`":`"land-ministry`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/workflow/s38a/start" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{}' } 404 'Normal route does not expose the Section 38A branch'
     $possessionSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"role":"acquisition-officer"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body "{`"role`":`"acquisition-officer`",`"password`":`"$demoPassword`"}"
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-005","possessionDate":"2026-12-30"}}' } 409 'Normal-route possession requires prior payment or court deposit'
     $paidPossession = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-004","possessionDate":"2026-12-30"}}'
     Assert-True ($paidPossession.item.status -eq 'Possession recorded') 'Normal-route possession proceeds for a lot with recorded compensation payment'
@@ -175,7 +185,7 @@ try {
     $depositedPossession = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $possessionSession -ContentType 'application/json' -Body '{"areaId":"LAM-018","action":"take-possession","fields":{"lot":"LOT-005","possessionDate":"2026-12-30"}}'
     Assert-True ($depositedPossession.item.status -eq 'Possession recorded') 'Normal-route possession may follow a recorded court deposit'
     $legalSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $legalSession -ContentType 'application/json' -Body '{"role":"legal"}'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $legalSession -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$demoPassword`"}"
     $appeal = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $legalSession -ContentType 'application/json' -Body '{"areaId":"LAM-015","action":"appeal","fields":{"lot":"LOT-004","reviewLevel":"LARC","caseReference":"AP-004","appealStatus":"Open"}}'
     Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"areaId":"LAM-020","action":"vest","fields":{"lot":"LOT-004","vestingReference":"VEST-004","assetReference":"ASSET-004"}}' } 409 'Open appeal blocks vesting finality'
     $resolvedAppeal = Invoke-RestMethod -Uri "$baseUrl/api/work-items" -Method Post -WebSession $legalSession -ContentType 'application/json' -Body "{`"areaId`":`"LAM-015`",`"action`":`"resolve`",`"fields`":{`"lot`":`"LOT-004`",`"recordId`":`"$($appeal.item.id)`",`"decision`":`"Resolved in demo`"}}"
@@ -187,11 +197,39 @@ try {
     $normalResult = Invoke-RestMethod -Uri "$baseUrl/api/workflow/s38/complete" -Method Post -WebSession $ministrySession -ContentType 'application/json' -Body '{"note":"Normal route vesting reference test-002"}'
     $normalVesting = @($normalResult.data.stages | Where-Object { $_.id -eq 's38' })[0]
     Assert-True ($normalVesting.status -eq 'complete') 'Normal route allows the Section 38 vesting step without Section 38A'
+
+    $passwordSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$demoPassword`"}"
+    $parallelPasswordSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $parallelPasswordSession -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$demoPassword`"}"
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body "{`"currentPassword`":`"incorrect`",`"newPassword`":`"Fresh-Demo-Password-2027!`"}" } 401 'Password change requires the correct current password'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body "{`"currentPassword`":`"$demoPassword`",`"newPassword`":`"short`"}" } 400 'Password change enforces the minimum password length'
+    $oldToken = $passwordSession.Cookies.GetCookies([Uri]$baseUrl)['lais_session'].Value
+    $stalePasswordSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $staleCookie = New-Object System.Net.Cookie('lais_session', $oldToken, '/', '127.0.0.1')
+    $stalePasswordSession.Cookies.Add([Uri]$baseUrl, $staleCookie)
+    $parallelOldToken = $parallelPasswordSession.Cookies.GetCookies([Uri]$baseUrl)['lais_session'].Value
+    $parallelStaleSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $parallelStaleCookie = New-Object System.Net.Cookie('lais_session', $parallelOldToken, '/', '127.0.0.1')
+    $parallelStaleSession.Cookies.Add([Uri]$baseUrl, $parallelStaleCookie)
+    $changedPassword = 'Fresh-Demo-Password-2027!'
+    $passwordChange = Invoke-RestMethod -Uri "$baseUrl/api/change-password" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body "{`"currentPassword`":`"$demoPassword`",`"newPassword`":`"$changedPassword`"}"
+    $newToken = $passwordSession.Cookies.GetCookies([Uri]$baseUrl)['lais_session'].Value
+    Assert-True ($newToken -ne $oldToken -and $passwordChange.message -like '*session was rotated*') 'Password change rotates the active session token'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $stalePasswordSession } 401 'Password change revokes the prior session token'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/app-data" -Method Get -WebSession $parallelStaleSession } 401 'Password change revokes other active sessions for the account'
+    Assert-True ((Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $passwordSession).user.role -eq 'legal') 'Rotated password-change session remains authenticated'
+    $newPasswordLogin = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -WebSession $newPasswordLogin -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$changedPassword`"}"
+    Assert-True ((Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $newPasswordLogin).user.role -eq 'legal') 'Changed password is persisted and accepts a new login'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/login" -Method Post -ContentType 'application/json' -Body "{`"role`":`"legal`",`"password`":`"$demoPassword`"}" } 401 'Changed password no longer accepts the seed credential'
+    $null = Invoke-RestMethod -Uri "$baseUrl/api/logout" -Method Post -WebSession $passwordSession -ContentType 'application/json' -Body '{}'
+    Assert-Status { Invoke-RestMethod -Uri "$baseUrl/api/session" -Method Get -WebSession $passwordSession } 401 'Logout revokes the rotated session'
     Write-Host "`n$assertions integration checks passed."
 } catch {
-    Write-Error $_
     if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 30 }
     if (Test-Path -LiteralPath $errorPath) { Get-Content -LiteralPath $errorPath -Tail 30 }
+    Write-Error $_
     exit 1
 } finally {
     if ($null -ne $process -and -not $process.HasExited) {

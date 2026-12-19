@@ -5,7 +5,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $dataFile = Join-Path $DataDirectory 'acquisitions.json'
+$userFile = Join-Path $DataDirectory 'users.json'
 $seedFile = Join-Path $PSScriptRoot 'data\demo-data.json'
+$seedUsersFile = Join-Path $PSScriptRoot 'data\demo-users.json'
 $publicDirectory = Join-Path $PSScriptRoot 'public'
 $roleDirectory = @(
     @{ id = 'acquisition-officer'; label = 'Acquisition Officer'; person = 'Amara Perera'; initials = 'AP' },
@@ -19,6 +21,7 @@ $roleDirectory = @(
     @{ id = 'accounts'; label = 'Accounts'; person = 'Sajith Wickrama'; initials = 'SW' }
 )
 $sessions = @{}
+$loginFailures = @{}
 $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add("http://127.0.0.1:$Port/")
 
@@ -44,7 +47,12 @@ function Get-SessionUser {
     $cookie = $Request.Cookies['lais_session']
     if ($null -eq $cookie) { return $null }
     if (-not $sessions.ContainsKey($cookie.Value)) { return $null }
-    return $sessions[$cookie.Value]
+    $session = $sessions[$cookie.Value]
+    if ($session.expiresAt -le (Get-Date)) {
+        $sessions.Remove($cookie.Value)
+        return $null
+    }
+    return $session.user
 }
 
 function Save-Store {
@@ -53,6 +61,49 @@ function Save-Store {
     $temporary = "$dataFile.tmp"
     [System.IO.File]::WriteAllText($temporary, $json, [System.Text.Encoding]::UTF8)
     Move-Item -LiteralPath $temporary -Destination $dataFile -Force
+}
+
+function Read-UserStore {
+    $users = Get-Content -LiteralPath $userFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($account in $users) { $account }
+}
+
+function Save-UserStore {
+    param($Users)
+    $json = ConvertTo-Json -InputObject $Users -Depth 10
+    $temporary = "$userFile.tmp"
+    [System.IO.File]::WriteAllText($temporary, $json, [System.Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $temporary -Destination $userFile -Force
+}
+
+function New-PasswordHash {
+    param([string]$Password)
+    $salt = New-Object byte[] 16
+    $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($salt) } finally { $random.Dispose() }
+    $iterations = 160000
+    $derive = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password, $salt, $iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    try { $hash = $derive.GetBytes(32) } finally { $derive.Dispose() }
+    return @{ salt = [Convert]::ToBase64String($salt); passwordHash = [Convert]::ToBase64String($hash); iterations = $iterations }
+}
+
+function Test-Password {
+    param([string]$Password, $Account)
+    $salt = [Convert]::FromBase64String([string]$Account.salt)
+    $expected = [Convert]::FromBase64String([string]$Account.passwordHash)
+    if ($expected.Length -ne 32) { return $false }
+    $derive = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password, $salt, [int]$Account.iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    try { $actual = $derive.GetBytes($expected.Length) } finally { $derive.Dispose() }
+    $difference = 0
+    for ($index = 0; $index -lt $expected.Length; $index++) { $difference = $difference -bor ($actual[$index] -bxor $expected[$index]) }
+    return $difference -eq 0
+}
+
+function Set-SessionCookie {
+    param($Context, [string]$Token)
+    $cookie = "lais_session=$Token; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"
+    if ($Context.Request.IsSecureConnection) { $cookie += '; Secure' }
+    $Context.Response.Headers.Add('Set-Cookie', $cookie)
 }
 
 function Get-NextStage {
@@ -182,6 +233,9 @@ if (-not (Test-Path -LiteralPath $DataDirectory)) {
 if (-not (Test-Path -LiteralPath $dataFile)) {
     Copy-Item -LiteralPath $seedFile -Destination $dataFile
 }
+if (-not (Test-Path -LiteralPath $userFile)) {
+    Copy-Item -LiteralPath $seedUsersFile -Destination $userFile
+}
 
 $listener.Start()
 Write-Host "LAIS.RDA demo server listening at http://127.0.0.1:$Port"
@@ -207,13 +261,28 @@ try {
             }
             if ($path -eq '/api/login' -and $method -eq 'POST') {
                 $body = Read-JsonBody $request
-                $role = @($roleDirectory | Where-Object { $_.id -eq [string]$body.role } | Select-Object -First 1)
-                if ($role.Count -eq 0) { Write-JsonResponse $context 400 @{ error = 'Choose a supported demo role.' }; continue }
+                $password = [string]$body.password
+                $users = @(Read-UserStore)
+                $account = @($users | Where-Object { $_.role -eq [string]$body.role -or $_.email -eq ([string]$body.email).Trim().ToLowerInvariant() } | Select-Object -First 1)
+                $failureKey = "$($request.RemoteEndPoint.Address)|$([string]$body.role)|$(([string]$body.email).Trim().ToLowerInvariant())"
+                $failure = $loginFailures[$failureKey]
+                if ($null -ne $failure -and $failure.lockedUntil -gt (Get-Date)) {
+                    Write-JsonResponse $context 429 @{ error = 'Too many unsuccessful sign-in attempts. Try again in five minutes.' }; continue
+                }
+                $accountToVerify = if ($account.Count -gt 0) { $account[0] } else { $users[0] }
+                $passwordValid = -not [string]::IsNullOrEmpty($password) -and (Test-Password $password $accountToVerify)
+                if ($account.Count -eq 0 -or -not $passwordValid) {
+                    $failures = if ($null -eq $failure) { 1 } else { [int]$failure.count + 1 }
+                    $lockedUntil = if ($failures -ge 5) { (Get-Date).AddMinutes(5) } else { [datetime]::MinValue }
+                    $loginFailures[$failureKey] = @{ count = $failures; lockedUntil = $lockedUntil }
+                    Write-JsonResponse $context 401 @{ error = 'Invalid role / username or password.' }; continue
+                }
+                $loginFailures.Remove($failureKey)
                 $token = [Guid]::NewGuid().ToString('N')
-                $identity = $role[0]
-                $sessionUser = @{ id = $identity.id; role = $identity.id; roleLabel = $identity.label; name = $identity.person; initials = $identity.initials }
-                $sessions[$token] = $sessionUser
-                $context.Response.Headers.Add('Set-Cookie', "lais_session=$token; Path=/; HttpOnly; SameSite=Lax")
+                $identity = @($roleDirectory | Where-Object { $_.id -eq $account[0].role } | Select-Object -First 1)[0]
+                $sessionUser = @{ id = $account[0].id; email = $account[0].email; role = $account[0].role; roleLabel = $identity.label; name = $account[0].name; initials = $account[0].initials }
+                $sessions[$token] = @{ user = $sessionUser; expiresAt = (Get-Date).AddHours(8) }
+                Set-SessionCookie $context $token
                 Write-JsonResponse $context 200 @{ user = $sessionUser; mode = 'demo' }
                 continue
             }
@@ -226,15 +295,15 @@ try {
                 if ($claimant.Count -eq 0) { Write-JsonResponse $context 401 @{ error = 'The claimant credentials could not be verified.' }; continue }
                 $token = [Guid]::NewGuid().ToString('N')
                 $sessionUser = @{ id = $claimant[0].id; role = 'public'; roleLabel = 'Claimant'; name = 'Verified claimant'; initials = 'CL'; claimantId = $claimant[0].id }
-                $sessions[$token] = $sessionUser
-                $context.Response.Headers.Add('Set-Cookie', "lais_session=$token; Path=/; HttpOnly; SameSite=Lax")
+                $sessions[$token] = @{ user = $sessionUser; expiresAt = (Get-Date).AddHours(8) }
+                Set-SessionCookie $context $token
                 Write-JsonResponse $context 200 @{ user = $sessionUser; mode = 'claimant-demo' }
                 continue
             }
             if ($path -eq '/api/logout' -and $method -eq 'POST') {
                 $cookie = $request.Cookies['lais_session']
                 if ($null -ne $cookie) { $sessions.Remove($cookie.Value) }
-                $context.Response.Headers.Add('Set-Cookie', 'lais_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0')
+                $context.Response.Headers.Add('Set-Cookie', 'lais_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT')
                 Write-JsonResponse $context 200 @{ ok = $true }
                 continue
             }
@@ -260,6 +329,32 @@ try {
                 if ($path -eq '/api/app-data' -and $method -eq 'GET') {
                     $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
                     Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = (Get-RedactedStore $store) }
+                    continue
+                }
+                if ($path -eq '/api/change-password' -and $method -eq 'POST') {
+                    $body = Read-JsonBody $request
+                    $currentPassword = [string]$body.currentPassword
+                    $newPassword = [string]$body.newPassword
+                    if ($newPassword.Length -lt 12) { Write-JsonResponse $context 400 @{ error = 'New passwords must be at least 12 characters.' }; continue }
+                    if ($newPassword -eq $currentPassword) { Write-JsonResponse $context 400 @{ error = 'Choose a new password different from the current password.' }; continue }
+                    $users = @(Read-UserStore)
+                    $account = @($users | Where-Object { $_.id -eq $user.id } | Select-Object -First 1)
+                    if ($account.Count -eq 0 -or -not (Test-Password $currentPassword $account[0])) { Write-JsonResponse $context 401 @{ error = 'Current password is incorrect.' }; continue }
+                    $passwordHash = New-PasswordHash $newPassword
+                    $account[0].salt = $passwordHash.salt
+                    $account[0].passwordHash = $passwordHash.passwordHash
+                    $account[0].iterations = $passwordHash.iterations
+                    Save-UserStore $users
+                    foreach ($sessionToken in @($sessions.Keys)) {
+                        if ($sessions[$sessionToken].user.id -eq $user.id) { $sessions.Remove($sessionToken) }
+                    }
+                    $newToken = [Guid]::NewGuid().ToString('N')
+                    $sessions[$newToken] = @{ user = $user; expiresAt = (Get-Date).AddHours(8) }
+                    Set-SessionCookie $context $newToken
+                    $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    Add-AuditEvent $store $user.roleLabel 'Demo account password changed' $user.id 'security'
+                    Save-Store $store
+                    Write-JsonResponse $context 200 @{ user = $user; message = 'Password changed; your session was rotated.' }
                     continue
                 }
                 if ($path -eq '/api/work-items' -and $method -eq 'POST') {

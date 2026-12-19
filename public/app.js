@@ -110,7 +110,9 @@ function renderLogin(errorMessage = "") {
               ["line-ministry", "Line Ministry"], ["land-ministry", "Land Ministry"], ["legal", "Legal"], ["accounts", "Accounts"]
             ].map(([id, name]) => `<option value="${id}">${name}</option>`).join("")}
           </select>
-          <div class="demo-hint">Demo access is role-based for preview only. In production, connect your organization’s identity provider and enforce user assignments server-side.</div>
+          <label class="label" for="password-input">Password</label>
+          <input class="input" type="password" id="password-input" autocomplete="current-password" required>
+          <div class="demo-hint">Demo-only shared password: <strong>Demo-Only-NotASecret-2026!</strong>. Accounts use salted PBKDF2 hashes; change the password after sign-in. Never reuse this credential outside the local demo.</div>
           <div class="login-error" id="login-error">${escapeHtml(errorMessage)}</div>
           <button class="btn btn-primary btn-block" type="submit">Continue to workspace <span>→</span></button>
           <div class="sso-note">SSO-ready sign-in boundary · No external identity service is connected in this demo.</div>
@@ -123,7 +125,7 @@ function renderLogin(errorMessage = "") {
     const button = event.currentTarget.querySelector("button");
     button.disabled = true;
     try {
-      await request("/api/login", { method: "POST", body: JSON.stringify({ role: document.querySelector("#role-select").value }) });
+      await request("/api/login", { method: "POST", body: JSON.stringify({ role: document.querySelector("#role-select").value, password: document.querySelector("#password-input").value }) });
       location.hash = "#overview";
       await boot();
     } catch (error) {
@@ -206,7 +208,7 @@ function renderShell() {
           <div class="top-actions">
             <div class="search-wrap"><span class="search-icon">⌕</span><input id="global-search" class="search-input" placeholder="Search lots, claims…" aria-label="Search lots or claims"></div>
             <button class="icon-button" title="Deadlines and notifications" aria-label="Deadlines and notifications" data-nav="reports">♧</button>
-            <div class="user-menu"><div class="avatar">${escapeHtml(sessionUser.initials)}</div><div class="user-name">${escapeHtml(sessionUser.name)}<span class="user-role">${escapeHtml(sessionUser.roleLabel)}</span></div><button class="icon-button" id="logout-button" title="Sign out" aria-label="Sign out">↪</button></div>
+            <div class="user-menu"><div class="avatar">${escapeHtml(sessionUser.initials)}</div><div class="user-name">${escapeHtml(sessionUser.name)}<span class="user-role">${escapeHtml(sessionUser.roleLabel)}</span></div><button class="icon-button" data-action="change-password" title="Change password" aria-label="Change password">⚿</button><button class="icon-button" id="logout-button" title="Sign out" aria-label="Sign out">↪</button></div>
           </div>
         </header>
         <main class="content" id="page-content">${renderPage()}</main>
@@ -594,6 +596,22 @@ function bindPageActions() {
 }
 
 function handleAction(action) {
+  if (action === "change-password") {
+    openModal("Change demo password", `<p class="muted small">Changing the password rotates your current session. Password hashes are stored locally; this demo account is not an organizational identity.</p><label class="label" for="current-password">Current password</label><input class="input" id="current-password" name="currentPassword" type="password" autocomplete="current-password" required><label class="label" for="new-password">New password</label><input class="input" id="new-password" name="newPassword" type="password" minlength="12" autocomplete="new-password" required><label class="label" for="confirm-password">Confirm new password</label><input class="input" id="confirm-password" name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required>`, async (values) => {
+      if (values.newPassword !== values.confirmPassword) { showToast("New passwords do not match.", true); return; }
+      delete values.confirmPassword;
+      try {
+        const response = await request("/api/change-password", { method: "POST", body: JSON.stringify(values) });
+        sessionUser = response.user;
+        appData = (await request("/api/app-data")).data;
+        showToast(response.message);
+        renderShell();
+      } catch (error) {
+        showToast(error.message, true);
+      }
+    }, "Change password");
+    return;
+  }
   const workflowActions = {
     "new-acquisition": "LAM-001", "add-lot": "LAM-004", "register-claimant": "LAM-009",
     "record-objection": "LAM-011", "new-valuation": "LAM-013", "prepare-voucher": "LAM-017",
