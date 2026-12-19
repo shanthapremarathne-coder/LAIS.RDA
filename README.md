@@ -2,7 +2,7 @@
 
 A self-contained, local demonstration of an end-to-end land-acquisition workspace. It uses a PowerShell HTTP API, a JSON file store, and a dependency-free browser interface; no accounts, paid services, external APIs, or secrets are required.
 
-> **Requirements source:** The referenced 36-page requirements PDF was not present in the repository or this session's Library. This implementation follows the workflow and role requirements in the request, using the supplied statutory section labels as workflow checkpoints. It is a demonstrator, not a legal interpretation or production system.
+> **Requirements source:** The source PDF is not present in this repository. This prototype follows the detailed LAM 001–028 workflow summary supplied in the request. It is a demonstrator, not a legal interpretation, complete statutory implementation or production system. Confirm each rule, notice period, form and statutory mapping against the controlling documents and authorized counsel before operational use.
 
 ## Run locally
 
@@ -18,21 +18,24 @@ The server binds to loopback only. Keep it local; it is not intended to be expos
 
 ## Demo access
 
-The login screen lets you select an organizational role without a password. Available staff roles are Acquisition Officer, Lands Division, Highway / Project, Survey, Valuation, Line Ministry, Land Ministry, Legal, and Accounts. The Public / Claimant role opens the public status-lookup view.
+The login screen lets you select an organizational role without a password. Available staff roles are Acquisition Officer, Lands Division, Highway / Project, Survey, Valuation, Line Ministry, Land Ministry, Legal, and Accounts. Claimants use the separate status service: the server verifies a fictional seeded NIC, then issues a claimant-scoped session.
 
-The public lookup accepts only fictional seed NICs, for example `000000000V`. Its response contains a claim reference, lot reference, status, preferred language and update date—not claimant name, NIC, contact details, identity documents, bank details or compensation amounts. Staff app-data responses omit raw NIC values; lookup matching happens server-side.
+The claimant demo accepts fictional seed NICs such as `000000000V`. After verification, the response is limited to that claimant's name, claim reference, lot, status, preferred language and update date. It does not expose NIC, contact details, identity documents, bank details, evidence or compensation amounts. Staff API responses also omit raw NIC values; claimant matching happens server-side. Newly registered demo claimants do not collect NICs and therefore cannot sign into the claimant portal.
 
 ## Included workflows
 
 - Project register with SLRAMS, road, district, area, project route and lot progress.
 - A role-owned statutory sequence from initiation and tracing through Section 44, including Section 38A on the expedited route.
 - Sections 2–44 are represented in sequence. Sections lacking source-PDF mapping are explicitly marked "procedure mapping required" and do not silently claim statutory behavior.
-- Server-side role checks, one-current-stage gating, required completion notes and an appended demo audit entry.
+- A navigable LAM 001–028 workbench with role-gated, persistent project, tracing, notice, claim, inquiry, valuation, award, appeal, deposit, payment, possession, vesting, divesting, resettlement, retention, document, notification, report and audit records.
+- Server-side role checks, one-current-stage gating, required completion notes, dual-authority and applicable DS-consent checks, SLRAMS demo validation, a configurable minimum inquiry-notice gate, valuation-before-award, and appeal-finality-before-vesting.
+- Normal-route possession requires payment or a court deposit; expedited possession requires completed Section 38A authority and can calculate clearly labeled demo interest.
 - Schematic lot map, lot status/risk cards, claimant register, preferred language, nominee and evidence checklist.
-- Objections, inquiry/hearing, valuation, awards, appeals, legal matters, vouchers, compensation, possession, vesting, resettlement, retention and audit screens.
-- Responsive layout, local search/filter controls, demo CSV lot export and a privacy-limited public claimant lookup.
+- Objections, inquiry/hearing, valuation, awards, appeals, legal matters, vouchers, compensation, possession, vesting, resettlement, retention and audit screens backed by saved local records.
+- Clearly labeled local simulations for SLRAMS, Survey, Government Printer, Valuation, ministries, Registrar General, AP Finance, Fixed Assets and project management; no external calls are made.
+- Multilingual document/evidence metadata, deadline reminders, management/road/lot CSV reports, responsive layout and local search/filter controls.
 
-All seed records, names, references, amounts, dates and NICs are fictional. The map is schematic and not cadastral data.
+All seed records, names, references, amounts, dates and NICs are fictional. Evidence and document entries store metadata only; no file content is uploaded. The map is schematic and not cadastral data. The 14-day inquiry notice interval is an editable demo policy, not a statutory period.
 
 ## Tests
 
@@ -42,8 +45,8 @@ Run the API/login/workflow integration checks from PowerShell:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 ```
 
-The test starts an isolated server on port 5081 with a temporary data directory, checks login protection and public lookup privacy, verifies role-denied and authorized stage actions, checks the normal route skips Section 38A, then confirms a workflow transition and audit event.
+The test starts an isolated server on port 5081 with a temporary data directory. It checks claimant-scoped authentication and privacy, role-based work areas, dual authority and DS consent, simulated SLRAMS validation, inquiry notice timing, award and payment gates, persistence, simulated integrations, late claims, expedited interest, normal-route payment/deposit prerequisites, appeal finality, vesting, divesting and the normal-route Section 38 branch.
 
 ## Production integration boundary
 
-The demo's role picker and in-memory cookie sessions are not authentication. Its local JSON store is not a transactional or multi-user database. For operational use, replace the demo sign-in with the organization's SSO/OIDC integration, enforce least-privilege assignments in an identity-aware backend, use a supported transactional datastore, protect uploaded evidence and personal data, and provide tamper-evident audit retention, backups, monitoring and approved legal retention policies. Validate statutory rules, stage definitions, forms, notices and deadlines against the controlling documents and agency counsel before use. No identity, payment, document-storage or mapping service is connected.
+The staff role picker and in-memory cookie sessions are not authentication. Claimant NIC matching is a local demo-only verification step, not a production identity assurance method. The local JSON store is not a transactional or multi-user database. For operational use, replace demo sign-in with the organization's SSO/OIDC integration, establish an approved claimant identity-verification flow, enforce least-privilege assignments in an identity-aware backend, use a supported transactional datastore, protect evidence and personal data, and provide tamper-evident audit retention, backups, monitoring and approved legal retention policies. Validate statutory rules, stage definitions, forms, notices, deadlines and integration contracts against the controlling documents and agency counsel before use. No identity, payment, document-storage, mapping or government integration is connected.

@@ -16,8 +16,7 @@ $roleDirectory = @(
     @{ id = 'line-ministry'; label = 'Line Ministry'; person = 'Ruwani Senanayake'; initials = 'RS' },
     @{ id = 'land-ministry'; label = 'Land Ministry'; person = 'Kavindu Dias'; initials = 'KD' },
     @{ id = 'legal'; label = 'Legal'; person = 'Ishara de Alwis'; initials = 'IA' },
-    @{ id = 'accounts'; label = 'Accounts'; person = 'Sajith Wickrama'; initials = 'SW' },
-    @{ id = 'public'; label = 'Public / Claimant'; person = 'Demo claimant'; initials = 'DC' }
+    @{ id = 'accounts'; label = 'Accounts'; person = 'Sajith Wickrama'; initials = 'SW' }
 )
 $sessions = @{}
 $listener = [System.Net.HttpListener]::new()
@@ -75,6 +74,78 @@ function Add-AuditEvent {
         reference = $Reference
         type = $Type
     }) + @($Store.audit)
+}
+
+function Get-RedactedStore {
+    param($Store)
+    $copy = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Store -Depth 20)
+    $copy.claimants = @($copy.claimants | Select-Object id, name, lot, claim, status, language, nominee, documents, updated)
+    return $copy
+}
+
+function Get-FieldValue {
+    param($Values, [string]$Name)
+    if ($null -eq $Values) { return $null }
+    $property = $Values.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Add-StoreRecord {
+    param($Store, [string]$Collection, $Record)
+    if ($null -eq $Store.$Collection) { $Store.$Collection = @() }
+    $Store.$Collection = @($Record) + @($Store.$Collection)
+}
+
+function Test-WorkItemExists {
+    param($Store, [string]$AreaId, [string]$Action, [string]$Lot)
+    foreach ($item in @($Store.workItems)) {
+        if ($item.areaId -eq $AreaId -and ($item.status -match '^(Approved|Awarded|Paid|Deposited|Possession recorded|Vested|Resolved|Complete)$') -and ($item.fields.lot -eq $Lot -or [string]::IsNullOrWhiteSpace($Lot))) {
+            if ([string]::IsNullOrWhiteSpace($Action) -or $item.action -eq $Action) { return $true }
+        }
+    }
+    return $false
+}
+
+function Add-IntegrationEvent {
+    param($Store, $User, [string]$Provider, [string]$Reference, [string]$Message)
+    if ($null -eq $Store.integrationEvents) { $Store.integrationEvents = @() }
+    $event = @{
+        id = 'INT-' + [Guid]::NewGuid().ToString('N').Substring(0, 8).ToUpperInvariant()
+        provider = $Provider
+        reference = $Reference
+        status = 'Simulated'
+        message = $Message
+        actor = $User.roleLabel
+        at = (Get-Date).ToString('o')
+        externalCallMade = $false
+    }
+    $Store.integrationEvents = @($event) + @($Store.integrationEvents)
+    return $event
+}
+
+function Get-WorkItemStatus {
+    param([string]$Action)
+    switch ($Action) {
+        'validate' { return 'Validated' }
+        'approve' { return 'Approved' }
+        'schedule' { return 'Scheduled' }
+        'award' { return 'Awarded' }
+        'appeal' { return 'Open' }
+        'resolve' { return 'Resolved' }
+        'deposit' { return 'Deposited' }
+        'pay' { return 'Paid' }
+        'take-possession' { return 'Possession recorded' }
+        'vest' { return 'Vested' }
+        'divest' { return 'Divested' }
+        'swap' { return 'Assigned' }
+        'retain' { return 'Retained' }
+        'release' { return 'Released' }
+        'report' { return 'Generated' }
+        'simulate' { return 'Simulated' }
+        'close' { return 'Complete' }
+        default { return 'Recorded' }
+    }
 }
 
 function Serve-StaticFile {
@@ -146,6 +217,20 @@ try {
                 Write-JsonResponse $context 200 @{ user = $sessionUser; mode = 'demo' }
                 continue
             }
+            if ($path -eq '/api/claimant-login' -and $method -eq 'POST') {
+                $body = Read-JsonBody $request
+                $nic = ([string]$body.nic).Trim().ToUpperInvariant()
+                if ($nic -notmatch '^\d{9}[VX]$|^\d{12}$') { Write-JsonResponse $context 400 @{ error = 'Enter a valid NIC format.' }; continue }
+                $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $claimant = @($store.claimants | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.nic) -and $_.nic.ToUpperInvariant() -eq $nic } | Select-Object -First 1)
+                if ($claimant.Count -eq 0) { Write-JsonResponse $context 401 @{ error = 'The claimant credentials could not be verified.' }; continue }
+                $token = [Guid]::NewGuid().ToString('N')
+                $sessionUser = @{ id = $claimant[0].id; role = 'public'; roleLabel = 'Claimant'; name = 'Verified claimant'; initials = 'CL'; claimantId = $claimant[0].id }
+                $sessions[$token] = $sessionUser
+                $context.Response.Headers.Add('Set-Cookie', "lais_session=$token; Path=/; HttpOnly; SameSite=Lax")
+                Write-JsonResponse $context 200 @{ user = $sessionUser; mode = 'claimant-demo' }
+                continue
+            }
             if ($path -eq '/api/logout' -and $method -eq 'POST') {
                 $cookie = $request.Cookies['lais_session']
                 if ($null -ne $cookie) { $sessions.Remove($cookie.Value) }
@@ -153,20 +238,19 @@ try {
                 Write-JsonResponse $context 200 @{ ok = $true }
                 continue
             }
-            if ($path -eq '/api/claimant-lookup' -and $method -eq 'POST') {
-                $body = Read-JsonBody $request
-                $nic = ([string]$body.nic).Trim().ToUpperInvariant()
-                if ($nic -notmatch '^\d{9}[VX]$|^\d{12}$') { Write-JsonResponse $context 400 @{ error = 'Enter a valid NIC format.' }; continue }
+            if ($path -eq '/api/claimant-status' -and $method -eq 'GET') {
+                if ($null -eq $user -or $user.role -ne 'public') { Write-JsonResponse $context 401 @{ error = 'Verify claimant identity to view a claim.' }; continue }
                 $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
-                $claimant = @($store.claimants | Where-Object { $_.nic.ToUpperInvariant() -eq $nic } | Select-Object -First 1)
-                if ($claimant.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'No demonstration claim was found. Confirm the NIC or contact the local acquisition office.' }; continue }
+                $claimant = @($store.claimants | Where-Object { $_.id -eq $user.claimantId } | Select-Object -First 1)
+                if ($claimant.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'The verified claimant record is no longer available.' }; continue }
                 Write-JsonResponse $context 200 @{
                     claimReference = $claimant[0].id
+                    claimantName = $claimant[0].name
                     status = $claimant[0].status
                     lotReference = $claimant[0].lot
                     preferredLanguage = $claimant[0].language
                     lastUpdated = $claimant[0].updated
-                    message = 'This demonstration lookup does not display identity documents, contact details, bank information or compensation amounts.'
+                    message = 'This authenticated demo view is limited to your claim status. Identity documents, contact details, bank information and compensation amounts are not displayed.'
                 }
                 continue
             }
@@ -175,8 +259,315 @@ try {
                 if ($user.role -eq 'public') { Write-JsonResponse $context 403 @{ error = 'Public claimant access is limited to the status lookup.' }; continue }
                 if ($path -eq '/api/app-data' -and $method -eq 'GET') {
                     $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $store.claimants = @($store.claimants | Select-Object id, name, lot, claim, status, language, nominee, documents, updated)
-                    Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = $store }
+                    Write-JsonResponse $context 200 @{ user = $user; roles = $roleDirectory; data = (Get-RedactedStore $store) }
+                    continue
+                }
+                if ($path -eq '/api/work-items' -and $method -eq 'POST') {
+                    $body = Read-JsonBody $request
+                    $areaId = [string]$body.areaId
+                    $action = [string]$body.action
+                    $store = Get-Content -LiteralPath $dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $area = @($store.workAreas | Where-Object { $_.id -eq $areaId } | Select-Object -First 1)
+                    if ($area.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Workflow area not found.' }; continue }
+                    if (@($area[0].roles) -notcontains $user.role) { Write-JsonResponse $context 403 @{ error = 'This role cannot act on the selected workflow area.' }; continue }
+                    $validActions = @('record', 'validate', 'submit', 'approve', 'schedule', 'award', 'appeal', 'resolve', 'deposit', 'pay', 'take-possession', 'vest', 'divest', 'swap', 'retain', 'release', 'report', 'simulate', 'close')
+                    if ($validActions -notcontains $action) { Write-JsonResponse $context 400 @{ error = 'Choose a supported workflow action.' }; continue }
+                    $fields = [ordered]@{}
+                    foreach ($fieldName in @($area[0].fields)) {
+                        $value = Get-FieldValue $body.fields ([string]$fieldName)
+                        if ($null -ne $value) { $fields[[string]$fieldName] = [string]$value }
+                    }
+                    $lot = [string]$fields['lot']
+                    $reference = [string]$fields['reference']
+                    if ($areaId -ne 'LAM-004' -and -not [string]::IsNullOrWhiteSpace($lot) -and @($store.lots | Where-Object { $_.id -eq $lot }).Count -eq 0) {
+                        Write-JsonResponse $context 404 @{ error = 'The lot reference is not present in this project.' }; continue
+                    }
+                    if ($action -eq 'approve' -and $areaId -eq 'LAM-003') {
+                        if ($fields['authorityOne'] -ne 'Approved' -or $fields['authorityTwo'] -ne 'Approved') {
+                            Write-JsonResponse $context 409 @{ error = 'Both authority decisions must be approved before this application can proceed.' }; continue
+                        }
+                        if (($store.project.westernProvince -or $fields['dsDivision'] -eq 'Western Province') -and $fields['dsConsent'] -ne 'Granted') {
+                            Write-JsonResponse $context 409 @{ error = 'Western Province Divisional Secretary consent is required before approval.' }; continue
+                        }
+                    }
+                    if ($action -eq 'validate' -and $areaId -eq 'LAM-002') {
+                        if ($fields['slramsId'] -ne $store.project.slramsId -or $fields['roadCode'] -ne $store.project.roadCode -or $fields['dsDivision'] -ne $store.project.dsDivision -or [string]::IsNullOrWhiteSpace([string]$fields['chainageStart']) -or [string]::IsNullOrWhiteSpace([string]$fields['chainageEnd'])) {
+                            Write-JsonResponse $context 409 @{ error = 'SLRAMS validation failed. Confirm the project, road code, chainage and DS division against the seeded register.' }; continue
+                        }
+                    }
+                    if ($action -eq 'schedule' -and $areaId -eq 'LAM-010') {
+                        $noticeDate = [datetime]::MinValue
+                        $hearingDate = [datetime]::MinValue
+                        $noticeOk = [datetime]::TryParse([string]$fields['noticeDate'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$noticeDate)
+                        $hearingOk = [datetime]::TryParse([string]$fields['hearingDate'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$hearingDate)
+                        if (-not $noticeOk -or -not $hearingOk -or ($hearingDate.Date - $noticeDate.Date).Days -lt [int]$store.policy.minimumInquiryNoticeDays) {
+                            Write-JsonResponse $context 409 @{ error = "Inquiry scheduling requires at least $($store.policy.minimumInquiryNoticeDays) days between notice and hearing in this demo policy." }; continue
+                        }
+                    }
+                    if ($areaId -eq 'LAM-009' -and $fields['lateClaim'] -eq 'Yes' -and [string]::IsNullOrWhiteSpace([string]$fields['lateClaimReason'])) {
+                        Write-JsonResponse $context 400 @{ error = 'A reason is required when registering a late claim.' }; continue
+                    }
+                    if ($action -eq 'award' -and $areaId -eq 'LAM-014' -and -not (Test-WorkItemExists $store 'LAM-013' 'approve' $lot)) {
+                        Write-JsonResponse $context 409 @{ error = 'An approved valuation report for this lot is required before an award can be recorded.' }; continue
+                    }
+                    if ($action -eq 'resolve' -and $areaId -eq 'LAM-015') {
+                        $recordId = [string]$fields['recordId']
+                        $appeal = @($store.workItems | Where-Object { $_.id -eq $recordId -and $_.areaId -eq 'LAM-015' -and $_.action -eq 'appeal' -and $_.status -eq 'Open' } | Select-Object -First 1)
+                        if ($appeal.Count -eq 0) { Write-JsonResponse $context 404 @{ error = 'Open appeal record not found.' }; continue }
+                        $appeal[0].status = 'Resolved'
+                        $appeal[0] | Add-Member -NotePropertyName resolvedAt -NotePropertyValue (Get-Date).ToString('o') -Force
+                    }
+                    $openAppeals = @($store.workItems | Where-Object { $_.areaId -eq 'LAM-015' -and $_.action -eq 'appeal' -and $_.status -eq 'Open' })
+                    if ($action -eq 'close' -and $areaId -eq 'LAM-015' -and $openAppeals.Count -gt 0) {
+                        Write-JsonResponse $context 409 @{ error = 'Open appeals must be resolved before the appeal process can be finalized.' }; continue
+                    }
+                    if ($action -eq 'deposit' -and $areaId -eq 'LAM-016') {
+                        $depositAmount = [decimal]0
+                        $amountValid = [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$depositAmount)
+                        if ([string]::IsNullOrWhiteSpace([string]$fields['caseReference']) -or -not $amountValid -or $depositAmount -le 0) {
+                            Write-JsonResponse $context 400 @{ error = 'A court case reference and positive deposit amount are required.' }; continue
+                        }
+                    }
+                    if ($action -eq 'pay' -and $areaId -eq 'LAM-017' -and ($fields['acceptance'] -ne 'Accepted' -or [string]::IsNullOrWhiteSpace([string]$fields['voucherReference']))) {
+                        Write-JsonResponse $context 409 @{ error = 'Claimant acceptance and a voucher reference are required before payment.' }; continue
+                    }
+                    if ($action -eq 'take-possession' -and $areaId -eq 'LAM-018') {
+                        if ([string]::IsNullOrWhiteSpace($lot) -or [string]::IsNullOrWhiteSpace([string]$fields['possessionDate'])) { Write-JsonResponse $context 400 @{ error = 'Lot and possession date are required.' }; continue }
+                        if ($store.project.route -eq 'expedited') {
+                            $urgentStage = @($store.stages | Where-Object { $_.id -eq 's38a' -and $_.status -eq 'complete' })
+                            if ($urgentStage.Count -eq 0) { Write-JsonResponse $context 409 @{ error = 'Section 38A authority must be complete before early possession on the expedited route.' }; continue }
+                        } else {
+                            $paid = @($store.payments | Where-Object { $_.lot -eq $lot -and $_.status -eq 'Paid' })
+                            $workItemPaid = Test-WorkItemExists $store 'LAM-017' 'pay' $lot
+                            $deposited = Test-WorkItemExists $store 'LAM-016' 'deposit' $lot
+                            if ($paid.Count -eq 0 -and -not $workItemPaid -and -not $deposited) { Write-JsonResponse $context 409 @{ error = 'Normal-route possession requires compensation payment or a recorded court deposit for this lot.' }; continue }
+                        }
+                        if ($store.project.route -eq 'expedited' -and -not [string]::IsNullOrWhiteSpace([string]$fields['compensationDueDate'])) {
+                            $possessionDate = [datetime]::MinValue
+                            $dueDate = [datetime]::MinValue
+                            if ([datetime]::TryParse([string]$fields['possessionDate'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$possessionDate) -and [datetime]::TryParse([string]$fields['compensationDueDate'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dueDate) -and $dueDate.Date -gt $possessionDate.Date) {
+                                $days = ($dueDate.Date - $possessionDate.Date).Days
+                                $principal = [decimal]0
+                                $rate = [decimal]0
+                                if (-not [decimal]::TryParse([string]$fields['principalAmount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$principal) -or -not [decimal]::TryParse([string]$fields['interestRate'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$rate) -or $principal -lt 0 -or $rate -lt 0) {
+                                    Write-JsonResponse $context 400 @{ error = 'Valid compensation principal and interest rate are required to calculate demo interest.' }; continue
+                                }
+                                $fields['interestDays'] = [string]$days
+                                $fields['interestLkr'] = [string][Math]::Round(($principal * $rate / 100 * $days / 365), 2)
+                            }
+                        }
+                    }
+                    if ($action -eq 'vest' -and $areaId -eq 'LAM-020') {
+                        $openAppeals = @($store.workItems | Where-Object { $_.areaId -eq 'LAM-015' -and $_.action -eq 'appeal' -and $_.status -eq 'Open' })
+                        if ($openAppeals.Count -gt 0) { Write-JsonResponse $context 409 @{ error = 'Open appeals block vesting finality.' }; continue }
+                        if (-not (Test-WorkItemExists $store 'LAM-018' 'take-possession' $lot)) { Write-JsonResponse $context 409 @{ error = 'A possession record is required before vesting can be completed.' }; continue }
+                    }
+                    if ($action -eq 'divest' -and $areaId -eq 'LAM-021' -and -not (Test-WorkItemExists $store 'LAM-020' 'vest' $lot)) {
+                        Write-JsonResponse $context 409 @{ error = 'A vested lot is required before a Section 39A divesting record can be entered.' }; continue
+                    }
+                    if ($action -eq 'swap' -and $areaId -eq 'LAM-019' -and ([string]::IsNullOrWhiteSpace([string]$fields['sourceLot']) -or [string]::IsNullOrWhiteSpace([string]$fields['destinationLot']) -or $fields['sourceLot'] -eq $fields['destinationLot'])) {
+                        Write-JsonResponse $context 400 @{ error = 'A resettlement swap needs distinct source and destination lot references.' }; continue
+                    }
+                    if ($action -eq 'swap' -and $areaId -eq 'LAM-019' -and (@($store.lots | Where-Object { $_.id -eq [string]$fields['sourceLot'] }).Count -eq 0 -or @($store.lots | Where-Object { $_.id -eq [string]$fields['destinationLot'] }).Count -eq 0)) {
+                        Write-JsonResponse $context 404 @{ error = 'Both resettlement lot references must exist in this project.' }; continue
+                    }
+                    if ($action -eq 'release' -and $areaId -eq 'LAM-022' -and $fields['approval'] -ne 'Approved') {
+                        Write-JsonResponse $context 409 @{ error = 'Records can be released only after an authorized approval is recorded.' }; continue
+                    }
+                    $lotArea = [decimal]0
+                    if ($areaId -eq 'LAM-004') {
+                        if ([string]::IsNullOrWhiteSpace($lot) -or [string]::IsNullOrWhiteSpace([string]$fields['plan']) -or [string]::IsNullOrWhiteSpace([string]$fields['owner'])) {
+                            Write-JsonResponse $context 400 @{ error = 'Lot reference, survey plan and claimant / owner label are required.' }; continue
+                        }
+                        if (@($store.lots | Where-Object { $_.id -eq $lot }).Count -gt 0) { Write-JsonResponse $context 409 @{ error = 'That lot reference already exists in this project.' }; continue }
+                        if (-not [decimal]::TryParse([string]$fields['area'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$lotArea) -or $lotArea -le 0) {
+                            Write-JsonResponse $context 400 @{ error = 'Enter a positive lot area in hectares.' }; continue
+                        }
+                    }
+                    if ($areaId -eq 'LAM-009' -and ([string]::IsNullOrWhiteSpace([string]$fields['claimantName']) -or [string]::IsNullOrWhiteSpace($lot) -or [string]::IsNullOrWhiteSpace([string]$fields['claimType']))) {
+                        Write-JsonResponse $context 400 @{ error = 'Claimant name, lot and claim type are required.' }; continue
+                    }
+                    $valuationAmount = [decimal]0
+                    if ($action -eq 'approve' -and $areaId -eq 'LAM-013') {
+                        if (-not [decimal]::TryParse([string]$fields['valuationAmount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$valuationAmount) -or $valuationAmount -le 0 -or [string]::IsNullOrWhiteSpace([string]$fields['reportReference'])) {
+                            Write-JsonResponse $context 400 @{ error = 'An approved valuation requires a positive amount and report reference.' }; continue
+                        }
+                    }
+                    $awardAmount = [decimal]0
+                    if ($action -eq 'award' -and $areaId -eq 'LAM-014') {
+                        if (-not [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$awardAmount) -or $awardAmount -le 0) {
+                            Write-JsonResponse $context 400 @{ error = 'A positive award amount is required.' }; continue
+                        }
+                    }
+                    $status = Get-WorkItemStatus $action
+                    $summary = [string]$fields['summary']
+                    if ([string]::IsNullOrWhiteSpace($summary)) { $summary = [string]$fields['reference'] }
+                    if ([string]::IsNullOrWhiteSpace($summary)) { $summary = "$action · $lot" }
+                    $workItem = @{
+                        id = 'WI-' + [Guid]::NewGuid().ToString('N').Substring(0, 10).ToUpperInvariant()
+                        areaId = $areaId
+                        areaTitle = $area[0].title
+                        action = $action
+                        status = $status
+                        lot = $lot
+                        reference = $reference
+                        summary = $summary
+                        fields = $fields
+                        actor = $user.roleLabel
+                        createdAt = (Get-Date).ToString('o')
+                    }
+                    if ($fields.Contains('interestLkr')) {
+                        $workItem.interestLkr = [decimal]$fields['interestLkr']
+                        $workItem.interestDays = [int]$fields['interestDays']
+                    }
+                    switch ($areaId) {
+                        'LAM-001' {
+                            Add-StoreRecord $store 'acquisitionRequests' @{
+                                id = $workItem.id; reference = $reference; summary = $summary; status = $status
+                                dueDate = [string]$fields['dueDate']; actor = $user.roleLabel; createdAt = $workItem.createdAt
+                            }
+                        }
+                        'LAM-004' {
+                            $newLot = @{
+                                id = $lot; plan = [string]$fields['plan']; owner = [string]$fields['owner']; area = $lotArea
+                                landUse = [string]$fields['landUse']; status = 'Tracing started'; stage = 'Tracing'
+                                risk = 'Medium'; coordinates = @(48, 48)
+                            }
+                            Add-StoreRecord $store 'lots' $newLot
+                            $store.project.lotsTotal = [int]$store.project.lotsTotal + 1
+                        }
+                        'LAM-009' {
+                            $claimStatus = if ($fields['lateClaim'] -eq 'Yes') { 'Late claim received' } else { 'Claim registered' }
+                            $newClaim = @{
+                                id = 'CLM-' + [Guid]::NewGuid().ToString('N').Substring(0, 8).ToUpperInvariant()
+                                name = [string]$fields['claimantName']; lot = $lot; claim = [string]$fields['claimType']
+                                status = $claimStatus; language = [string]$fields['language']; nominee = [string]$fields['nominee']
+                                documents = if ([string]::IsNullOrWhiteSpace([string]$fields['evidence'])) { 0 } else { 1 }
+                                updated = (Get-Date).ToString('yyyy-MM-dd'); demoIdentityAvailable = $false
+                            }
+                            Add-StoreRecord $store 'claimants' $newClaim
+                        }
+                        'LAM-011' {
+                            $objection = @{
+                                id = if ([string]::IsNullOrWhiteSpace($reference)) { 'OBJ-' + (Get-Date -Format 'yyyyMMdd') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 4).ToUpperInvariant() } else { $reference }
+                                lot = $lot; claimant = [string]$fields['claimantName']; type = [string]$fields['issueType']
+                                filed = [string]$fields['filedDate']; hearing = [string]$fields['hearingDate']
+                                status = if ([string]::IsNullOrWhiteSpace([string]$fields['hearingDate'])) { 'Inquiry record' } else { 'Hearing scheduled' }
+                                owner = $user.roleLabel; evidence = [string]$fields['evidence']; outcome = [string]$fields['outcome']
+                            }
+                            Add-StoreRecord $store 'objections' $objection
+                        }
+                        'LAM-012' {
+                            Add-StoreRecord $store 'legalCases' @{
+                                id = if ([string]::IsNullOrWhiteSpace([string]$fields['caseNumber'])) { $workItem.id } else { [string]$fields['caseNumber'] }
+                                lot = $lot; claimant = [string]$fields['claimantName']; noticeReference = [string]$fields['noticeReference']
+                                matter = [string]$fields['matter']; nextDate = [string]$fields['nextDate']; status = $status
+                                outcome = [string]$fields['outcome']; owner = $user.roleLabel
+                            }
+                        }
+                        'LAM-013' {
+                            $valuationStatus = if ($action -eq 'approve') { 'Approved' } else { $status }
+                            Add-StoreRecord $store 'valuations' @{
+                                id = if ([string]::IsNullOrWhiteSpace([string]$fields['valuationReference'])) { $workItem.id } else { [string]$fields['valuationReference'] }
+                                lot = $lot; amount = [string]$fields['valuationAmount']; reportReference = [string]$fields['reportReference']
+                                status = $valuationStatus; actor = $user.roleLabel; createdAt = $workItem.createdAt
+                            }
+                        }
+                        'LAM-014' {
+                            Add-StoreRecord $store 'awardRecords' @{
+                                id = if ([string]::IsNullOrWhiteSpace([string]$fields['awardReference'])) { $workItem.id } else { [string]$fields['awardReference'] }
+                                claimant = [string]$fields['claimantName']; lot = $lot; amount = $awardAmount
+                                noticeDate = [string]$fields['noticeDate']; status = $status; actor = $user.roleLabel
+                            }
+                        }
+                        'LAM-016' {
+                            if ($action -eq 'deposit') {
+                                Add-StoreRecord $store 'courtDeposits' @{
+                                    id = $workItem.id; caseReference = [string]$fields['caseReference']; lot = $lot
+                                    court = [string]$fields['court']; amount = $depositAmount; date = [string]$fields['depositDate']
+                                    status = 'Deposited'; actor = $user.roleLabel
+                                }
+                            }
+                        }
+                        'LAM-017' {
+                            if ($action -eq 'record' -or $action -eq 'pay') {
+                                $paymentStatus = if ($action -eq 'pay') { 'Paid' } else { 'Draft' }
+                                $paymentAmount = [decimal]0
+                                $null = [decimal]::TryParse([string]$fields['amount'], [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$paymentAmount)
+                                Add-StoreRecord $store 'payments' @{
+                                    voucher = [string]$fields['voucherReference']; lot = $lot; claimant = [string]$fields['claimantName']
+                                    amount = $paymentAmount; type = 'Compensation'; status = $paymentStatus; date = [string]$fields['paymentDate']
+                                }
+                            }
+                        }
+                        'LAM-018' {
+                            if ($action -eq 'take-possession') {
+                                Add-StoreRecord $store 'possessionRecords' @{
+                                    id = $workItem.id; lot = $lot; date = [string]$fields['possessionDate']
+                                    route = $store.project.route; status = 'Possession recorded'
+                                    interestLkr = $workItem.interestLkr; interestDays = $workItem.interestDays; actor = $user.roleLabel
+                                }
+                            }
+                        }
+                        'LAM-019' {
+                            Add-StoreRecord $store 'resettlements' @{
+                                id = $workItem.id; lot = $lot; household = [string]$fields['household']
+                                assignment = [string]$fields['assignment']; sourceLot = [string]$fields['sourceLot']
+                                destinationLot = [string]$fields['destinationLot']; reason = [string]$fields['reason']; status = $status
+                            }
+                        }
+                        'LAM-020' {
+                            if ($action -eq 'vest') {
+                                Add-StoreRecord $store 'vestingRecords' @{
+                                    id = $workItem.id; lot = $lot; vestingReference = [string]$fields['vestingReference']
+                                    gazetteReference = [string]$fields['gazetteReference']; assetReference = [string]$fields['assetReference']
+                                    completionDate = [string]$fields['completionDate']; status = 'Vested'; actor = $user.roleLabel
+                                }
+                            }
+                        }
+                        'LAM-021' {
+                            if ($action -eq 'divest') {
+                                Add-StoreRecord $store 'divestitures' @{
+                                    id = $workItem.id; lot = $lot; courtReference = [string]$fields['courtReference']
+                                    reason = [string]$fields['divestingReason']; decisionDate = [string]$fields['decisionDate']; status = 'Recorded'
+                                }
+                            }
+                        }
+                        'LAM-025' {
+                            Add-StoreRecord $store 'documentRecords' @{
+                                id = $workItem.id; claimantReference = [string]$fields['claimantReference']; claimant = [string]$fields['claimantName']
+                                lot = $lot; language = [string]$fields['language']; documentType = [string]$fields['documentType']
+                                documentReference = [string]$fields['documentReference']; deliveryDate = [string]$fields['deliveryDate']
+                                metadataOnly = $true; status = 'Registered'
+                            }
+                        }
+                        'LAM-026' {
+                            Add-StoreRecord $store 'notifications' @{
+                                id = $workItem.id; title = [string]$fields['notificationType']; reference = $reference
+                                dueDate = [string]$fields['dueDate']; recipientRole = [string]$fields['recipientRole']
+                                status = 'Pending'; message = [string]$fields['message']
+                            }
+                        }
+                        'LAM-027' {
+                            Add-StoreRecord $store 'issueRecords' @{
+                                id = $workItem.id; lot = $lot; issueType = [string]$fields['issueType']
+                                priority = [string]$fields['priority']; owner = [string]$fields['owner']; summary = $summary; status = 'Open'
+                            }
+                        }
+                    }
+                    $store.workItems = @($workItem) + @($store.workItems)
+                    if ($action -eq 'simulate' -or ($areaId -eq 'LAM-017' -and $action -eq 'pay')) {
+                        $provider = [string]$fields['integration']
+                        if ([string]::IsNullOrWhiteSpace($provider)) {
+                            $provider = [string]$area[0].integration
+                            if ($areaId -eq 'LAM-017') { $provider = 'AP finance' }
+                        }
+                        $providerEvent = Add-IntegrationEvent $store $user $provider $reference 'Local demo simulation only; no external system was contacted.'
+                        $workItem.integrationEventId = $providerEvent.id
+                    }
+                    Add-AuditEvent $store $user.roleLabel "$($area[0].id) $action" $reference 'workflow'
+                    Save-Store $store
+                    Write-JsonResponse $context 200 @{ data = (Get-RedactedStore $store); item = $workItem; message = "$($area[0].id) activity saved to the local demo register." }
                     continue
                 }
                 if ($path -match '^/api/workflow/([a-z0-9]+)/(complete|start)$' -and $method -eq 'POST') {
@@ -210,7 +601,7 @@ try {
                     $store.project.phase = $stage[0].label
                     $store.project.updatedAt = (Get-Date).ToString('o')
                     Save-Store $store
-                    Write-JsonResponse $context 200 @{ data = $store; message = "Stage $actionText and recorded in the audit trail." }
+                    Write-JsonResponse $context 200 @{ data = (Get-RedactedStore $store); message = "Stage $actionText and recorded in the audit trail." }
                     continue
                 }
                 Write-JsonResponse $context 404 @{ error = 'API endpoint not found' }
